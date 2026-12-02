@@ -9,6 +9,7 @@
     Folder,
     FolderPlus,
     Cloud,
+    Mail,
     FileText,
     RefreshCw,
     ExternalLink,
@@ -58,6 +59,15 @@
   let boxDevToken = $state("");
   let boxSourceName = $state("");
   let boxConnecting = $state(false);
+  let showImapModal = $state(false);
+  let imapHost = $state("imap.gmail.com");
+  let imapPort = $state(993);
+  let imapUsername = $state("");
+  let imapPassword = $state("");
+  let imapMailbox = $state("INBOX");
+  let imapMaxMessages = $state(100);
+  let imapSourceName = $state("");
+  let imapConnecting = $state(false);
   let searchInputEl: HTMLInputElement | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let unlistenSync: UnlistenFn | null = null;
@@ -239,12 +249,42 @@
     }
   }
 
+  async function handleConnectImap() {
+    errorMsg = null;
+    if (!imapHost.trim() || !imapUsername.trim() || !imapPassword) {
+      errorMsg = "Please enter IMAP host, username, and password.";
+      return;
+    }
+    imapConnecting = true;
+    try {
+      const created = await invoke<SourceInfo>("connect_imap_source", {
+        host: imapHost.trim(),
+        port: Number(imapPort) || 993,
+        username: imapUsername.trim(),
+        password: imapPassword,
+        mailbox: imapMailbox.trim() || "INBOX",
+        maxMessages: Number(imapMaxMessages) || 100,
+        sourceName: imapSourceName.trim() || null,
+      });
+      showImapModal = false;
+      imapPassword = "";
+      imapSourceName = "";
+      selectedSourceId = created.id;
+      selectedFolderId = null;
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      imapConnecting = false;
+    }
+  }
+
   async function handleSyncAll() {
     loading = true;
     errorMsg = null;
     try {
       for (const src of sources) {
-        if (src.kind === "local_fs" || src.kind === "box") {
+        if (src.kind === "local_fs" || src.kind === "box" || src.kind === "imap") {
           await invoke<SyncResultDto>("sync_source", { sourceId: src.id });
         }
       }
@@ -349,13 +389,15 @@
     if (e.key === "Escape") {
       if (showBoxModal) {
         showBoxModal = false;
+      } else if (showImapModal) {
+        showImapModal = false;
       } else if (query) {
         clearSearch();
       }
       return;
     }
 
-    if (showBoxModal) return;
+    if (showBoxModal || showImapModal) return;
 
     const visibleDocs = isSearchMode ? searchHits.map((h) => h.document) : documents;
     if (visibleDocs.length === 0) return;
@@ -464,6 +506,15 @@
         >
           Box
         </button>
+        <button
+          type="button"
+          onclick={() => setSourceKind("imap")}
+          class="rounded-md px-2 py-0.5 transition {sourceKindFilter === 'imap'
+            ? 'bg-white text-purple-700 shadow-xs'
+            : 'text-slate-500 hover:text-slate-700'}"
+        >
+          Email
+        </button>
       </div>
 
       <button
@@ -509,7 +560,7 @@
             type="button"
             onclick={handleAddLocalFolder}
             disabled={loading}
-            class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-1.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
             title="Add local folder"
           >
             <FolderPlus class="h-3.5 w-3.5" />
@@ -519,11 +570,21 @@
             type="button"
             onclick={() => (showBoxModal = true)}
             disabled={loading}
-            class="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+            class="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-1.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
             title="Connect Box Cloud"
           >
             <Cloud class="h-3.5 w-3.5" />
             Box
+          </button>
+          <button
+            type="button"
+            onclick={() => (showImapModal = true)}
+            disabled={loading}
+            class="inline-flex items-center gap-1 rounded-md border border-purple-200 bg-purple-50 px-1.5 py-1 text-[11px] font-medium text-purple-700 hover:bg-purple-100 disabled:opacity-50"
+            title="Connect Email (IMAP)"
+          >
+            <Mail class="h-3.5 w-3.5" />
+            Mail
           </button>
         </div>
       </div>
@@ -559,6 +620,8 @@
                 >
                   {#if source.kind === "local_fs"}
                     <Folder class="h-4 w-4 text-amber-500 shrink-0" />
+                  {:else if source.kind === "imap"}
+                    <Mail class="h-4 w-4 text-purple-500 shrink-0" />
                   {:else}
                     <Cloud class="h-4 w-4 text-blue-500 shrink-0" />
                   {/if}
@@ -636,7 +699,7 @@
                       {/if}
                     </div>
                     <p class="mt-0.5 truncate text-xs text-slate-500">
-                      {hit.document.source_kind === "box" ? "Box Cloud" : "Local"} &middot; {formatBytes(hit.document.size_bytes)} &middot; {formatDate(hit.document.modified_at)}
+                      {hit.document.source_kind === "box" ? "Box Cloud" : hit.document.source_kind === "imap" ? "Email (IMAP)" : "Local"} &middot; {formatBytes(hit.document.size_bytes)} &middot; {formatDate(hit.document.modified_at)}
                     </p>
                     {#if hit.snippet}
                       <p class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600 [&>b]:rounded [&>b]:bg-amber-100 [&>b]:px-0.5 [&>b]:font-semibold [&>b]:text-slate-900">
@@ -683,7 +746,7 @@
                     {/if}
                   </div>
                   <p class="mt-0.5 truncate text-xs text-slate-500">
-                    {doc.source_kind === "box" ? "Box Cloud" : "Local"} &middot; {formatBytes(doc.size_bytes)} &middot; {formatDate(doc.modified_at)}
+                    {doc.source_kind === "box" ? "Box Cloud" : doc.source_kind === "imap" ? "Email (IMAP)" : "Local"} &middot; {formatBytes(doc.size_bytes)} &middot; {formatDate(doc.modified_at)}
                   </p>
                 </div>
                 <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium {doc.index_status === 'indexed'
@@ -729,13 +792,15 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <button
-              type="button"
-              onclick={() => selectedDoc && handleOpenDoc(selectedDoc)}
-              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
-            >
-              <ExternalLink class="h-3.5 w-3.5" /> {selectedDoc.source_kind === "box" ? "Open in Box" : "Open"}
-            </button>
+            {#if selectedDoc.source_kind !== "imap"}
+              <button
+                type="button"
+                onclick={() => selectedDoc && handleOpenDoc(selectedDoc)}
+                class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
+              >
+                <ExternalLink class="h-3.5 w-3.5" /> {selectedDoc.source_kind === "box" ? "Open in Box" : "Open"}
+              </button>
+            {/if}
             <button
               type="button"
               onclick={() => selectedDoc && handleCopyPath(selectedDoc)}
@@ -804,8 +869,133 @@
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="text-slate-400">Local + Box Cloud &middot; Tantivy Fuzzy Search &middot; Extractous</div>
+    <div class="text-slate-400">Local + Box + Email (IMAP) &middot; Tantivy Fuzzy Search &middot; Extractous</div>
   </footer>
+
+  <!-- Connect Email (IMAP) Modal -->
+  {#if showImapModal}
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+      <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <Mail class="h-5 w-5 text-purple-600" />
+            <h2 class="text-base font-semibold text-slate-900">Connect Email (IMAP)</h2>
+          </div>
+          <button
+            type="button"
+            onclick={() => (showImapModal = false)}
+            class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="space-y-3 text-xs">
+          <div>
+            <label for="imap-name" class="mb-1 block font-medium text-slate-700">Display Name (optional)</label>
+            <input
+              id="imap-name"
+              type="text"
+              bind:value={imapSourceName}
+              placeholder="e.g. Project Inbox"
+              class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-purple-500"
+            />
+          </div>
+          <div class="grid grid-cols-[1fr_90px] gap-2">
+            <div>
+              <label for="imap-host" class="mb-1 block font-medium text-slate-700">IMAP Host</label>
+              <input
+                id="imap-host"
+                type="text"
+                bind:value={imapHost}
+                placeholder="imap.gmail.com"
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-purple-500"
+              />
+            </div>
+            <div>
+              <label for="imap-port" class="mb-1 block font-medium text-slate-700">Port</label>
+              <input
+                id="imap-port"
+                type="number"
+                bind:value={imapPort}
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-purple-500"
+              />
+            </div>
+          </div>
+          <div>
+            <label for="imap-user" class="mb-1 block font-medium text-slate-700">Email / Username</label>
+            <input
+              id="imap-user"
+              type="email"
+              bind:value={imapUsername}
+              placeholder="you@example.com"
+              class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-purple-500"
+            />
+          </div>
+          <div>
+            <label for="imap-pass" class="mb-1 block font-medium text-slate-700">Password / App Password</label>
+            <input
+              id="imap-pass"
+              type="password"
+              bind:value={imapPassword}
+              placeholder="App-specific IMAP password"
+              class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-purple-500"
+            />
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label for="imap-mbox" class="mb-1 block font-medium text-slate-700">Mailbox</label>
+              <input
+                id="imap-mbox"
+                type="text"
+                bind:value={imapMailbox}
+                placeholder="INBOX"
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-purple-500"
+              />
+            </div>
+            <div>
+              <label for="imap-max" class="mb-1 block font-medium text-slate-700">Max Recent Emails</label>
+              <input
+                id="imap-max"
+                type="number"
+                min="1"
+                max="500"
+                bind:value={imapMaxMessages}
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-purple-500"
+              />
+            </div>
+          </div>
+          <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500">
+            Indexes both email bodies and PDF/Word/Excel attachments via TLS. For Gmail or Outlook, use an App Password.
+          </p>
+        </div>
+
+        <div class="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            onclick={() => (showImapModal = false)}
+            disabled={imapConnecting}
+            class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onclick={handleConnectImap}
+            disabled={imapConnecting}
+            class="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+          >
+            {#if imapConnecting}
+              <RefreshCw class="h-3.5 w-3.5 animate-spin" />
+              Connecting...
+            {:else}
+              Connect Mailbox
+            {/if}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   <!-- Connect Box Modal -->
   {#if showBoxModal}

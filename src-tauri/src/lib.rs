@@ -12,8 +12,8 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use unified_search_connectors::{
     await_oauth_callback, build_authorize_url, exchange_code_for_tokens, refresh_access_token,
-    BoxConnector, BoxCredentials, BoxOAuthConfig, Connector, LocalFsConnector,
-    BOX_OAUTH_CALLBACK_PORT,
+    BoxConnector, BoxCredentials, BoxOAuthConfig, Connector, ImapConnector, ImapCredentials,
+    LocalFsConnector, BOX_OAUTH_CALLBACK_PORT,
 };
 use unified_search_core::{
     DocumentRecord, FolderRecord, IndexStatus, SearchHit, SearchQuery, SourceInfo, SourceKind,
@@ -78,6 +78,23 @@ async fn load_box_connector(
         creds.access_token,
         app_data_dir.join("box_cache"),
     ))
+}
+
+async fn load_imap_connector(
+    store: &MetadataStore,
+    app_data_dir: &Path,
+    source_id: &str,
+) -> Result<ImapConnector, String> {
+    let raw = store
+        .get_credentials(source_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No IMAP credentials stored for source {source_id}"))?;
+
+    let creds: ImapCredentials =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt IMAP credentials: {e}"))?;
+
+    Ok(ImapConnector::new(creds, app_data_dir.join("imap_cache")))
 }
 
 fn spawn_extraction_worker(
@@ -152,6 +169,38 @@ fn spawn_extraction_worker(
                             }
                             Err(err) => {
                                 warn!("Box connector load failed: {}", err);
+                                let _ = store.mark_document_failed(&doc.id, &err).await;
+                                processed += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    SourceKind::Imap => {
+                        let Some(ext_id) = doc.external_id.as_deref() else {
+                            let _ = store
+                                .mark_document_failed(&doc.id, "missing IMAP UID")
+                                .await;
+                            processed += 1;
+                            continue;
+                        };
+                        match load_imap_connector(&store, &app_data_dir, &doc.source_id).await {
+                            Ok(connector) => {
+                                match connector.download_item_to_cache(ext_id, &doc.name).await {
+                                    Ok(p) => (p, true),
+                                    Err(err) => {
+                                        warn!("IMAP download failed for {}: {}", doc.name, err);
+                                        let _ = search_engine.index_document(&doc, "");
+                                        indexed_in_batch += 1;
+                                        let _ = store
+                                            .mark_document_failed(&doc.id, &err.to_string())
+                                            .await;
+                                        processed += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!("IMAP connector load failed: {}", err);
                                 let _ = store.mark_document_failed(&doc.id, &err).await;
                                 processed += 1;
                                 continue;
@@ -536,6 +585,98 @@ async fn connect_box_token(
 }
 
 #[tauri::command]
+async fn connect_imap_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    port: Option<u16>,
+    username: String,
+    password: String,
+    mailbox: Option<String>,
+    max_messages: Option<u32>,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let host = host.trim().to_string();
+    let username = username.trim().to_string();
+    if host.is_empty() || username.is_empty() || password.is_empty() {
+        return Err("IMAP host, username, and password are required".to_string());
+    }
+
+    let mbox = mailbox
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "INBOX".to_string());
+
+    let creds = ImapCredentials::new(
+        host.clone(),
+        port.unwrap_or(993),
+        username.clone(),
+        password,
+        mbox.clone(),
+        max_messages.unwrap_or(100),
+    );
+
+    let connector = ImapConnector::new(creds.clone(), state.app_data_dir.join("imap_cache"));
+    connector
+        .verify_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let display_name = source_name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("Email ({username})"));
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: display_name,
+        kind: SourceKind::Imap,
+        root_path: format!("{host}:{}/{mbox}", creds.port),
+        enabled: true,
+        last_synced_at: None,
+    };
+
+    state
+        .store
+        .upsert_source(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_credentials(&source.id, &creds_json)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, SourceKind::Imap, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    info!(
+        "Connected IMAP source '{}' ({}): {} folders, {} items",
+        source.name, source.root_path, summary.folders_synced, summary.documents_added
+    );
+
+    state.extract_signal.notify_one();
+    let _ = app.emit("sync-updated", &source.id);
+
+    state
+        .store
+        .get_source(&source.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "IMAP source disappeared after insert".to_string())
+}
+
+#[tauri::command]
 async fn remove_source(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -587,6 +728,14 @@ async fn sync_source(
                 let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
             }
             scanned
+        }
+        SourceKind::Imap => {
+            let connector =
+                load_imap_connector(&state.store, &state.app_data_dir, &source.id).await?;
+            connector
+                .full_scan(&source)
+                .await
+                .map_err(|e| e.to_string())?
         }
         other => {
             return Err(format!("Connector for {other:?} is not implemented yet"));
@@ -785,6 +934,7 @@ pub fn run() {
             add_local_source,
             connect_box_oauth,
             connect_box_token,
+            connect_imap_source,
             remove_source,
             sync_source,
             trigger_extraction,

@@ -4,6 +4,7 @@
 //! - `box_api`: Box Cloud OAuth 2.0 authentication, recursive folder listing, file download, and Events API delta sync.
 
 pub mod box_api;
+pub mod imap_mail;
 pub mod local_fs;
 
 pub use box_api::{
@@ -11,5 +12,6 @@ pub use box_api::{
     BoxConnector, BoxCredentials, BoxOAuthConfig, BOX_OAUTH_CALLBACK_PORT,
     BOX_OAUTH_REDIRECT_URI,
 };
+pub use imap_mail::{ImapConnector, ImapCredentials};
 pub use local_fs::LocalFsConnector;
 pub use unified_search_core::{ChangeEvent, ChangeKind, Connector, ConnectorCapabilities};
