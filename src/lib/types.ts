@@ -77,3 +77,10 @@ export interface SystemStatus {
   indexed_count: number;
   app_data_dir: string;
 }
+
+export interface CompanionStatus {
+  running: boolean;
+  url: string | null;
+  token: string | null;
+  qr_svg: string | null;
+}

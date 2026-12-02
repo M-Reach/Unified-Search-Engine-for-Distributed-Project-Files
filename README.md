@@ -15,6 +15,9 @@ A cross-platform desktop application (**Tauri 2.0 + Rust + Svelte 5**) that crea
   - **NAS / SFTP (`sftp` — Bonus):** Pure-Rust async SSH/SFTP (`russh` + `russh-sftp`) recursive scanning and on-demand file download (auto-skipping Synology `@eaDir` / `#recycle`).
 - **OS Keyring Credential Security (v0.2.0):**
   - All OAuth tokens and IMAP/SFTP credentials are stored in the native OS Keyring (**Windows Credential Manager**, **macOS Keychain**, or **Linux Secret Service** via `keyring`) rather than plaintext in SQLite, with automatic migration of legacy entries.
+- **iOS / Mobile Companion App (v0.3.0):**
+  - Toggleable LAN Companion Server (`axum` on port `42820`, off by default) secured with a per-session random pairing token and scannable **QR code**.
+  - Serves a mobile-optimized **iOS PWA** (`Add to Home Screen` in Safari) supporting Hybrid/Keyword/Semantic search, file-type filters, and extracted text previews over local Wi-Fi.
 - **Document Text Extraction (`extractous`):**
   - Extracts text and metadata from PDFs, Word (`.doc`/`.docx`), Excel (`.xls`/`.xlsx`), PowerPoint, Markdown, CSV, JSON, XML, `.ids`, `.ifc`, and source files on a non-blocking background worker pool.
   - Skips binary media/archives cleanly while still keeping them searchable by filename.

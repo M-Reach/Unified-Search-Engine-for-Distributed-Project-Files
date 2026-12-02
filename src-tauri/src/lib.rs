@@ -1,7 +1,11 @@
+mod companion;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use companion::{CompanionHandle, CompanionStatus};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -52,6 +56,7 @@ pub struct AppState {
     pub embedder: Arc<LocalSemanticEmbedder>,
     pub extract_signal: Arc<Notify>,
     pub watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    pub companion: Arc<Mutex<Option<CompanionHandle>>>,
     pub app_data_dir: PathBuf,
 }
 
@@ -1331,6 +1336,49 @@ async fn sync_source(
 }
 
 #[tauri::command]
+async fn start_companion(state: State<'_, AppState>) -> Result<CompanionStatus, String> {
+    let mut guard = state.companion.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(existing.status.clone());
+    }
+    let handle = companion::start_companion_server(
+        state.store.clone(),
+        state.search_engine.clone(),
+        state.embedder.clone(),
+        state.app_data_dir.display().to_string(),
+    )
+    .await?;
+    let status = handle.status.clone();
+    *guard = Some(handle);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn stop_companion(state: State<'_, AppState>) -> Result<CompanionStatus, String> {
+    let mut guard = state.companion.lock().await;
+    if let Some(handle) = guard.take() {
+        let _ = handle.shutdown_tx.send(());
+    }
+    Ok(CompanionStatus {
+        running: false,
+        url: None,
+        token: None,
+        qr_svg: None,
+    })
+}
+
+#[tauri::command]
+async fn get_companion_status(state: State<'_, AppState>) -> Result<CompanionStatus, String> {
+    let guard = state.companion.lock().await;
+    Ok(guard.as_ref().map(|h| h.status.clone()).unwrap_or(CompanionStatus {
+        running: false,
+        url: None,
+        token: None,
+        qr_svg: None,
+    }))
+}
+
+#[tauri::command]
 async fn trigger_extraction(state: State<'_, AppState>) -> Result<(), String> {
     state.extract_signal.notify_one();
     Ok(())
@@ -1571,6 +1619,7 @@ pub fn run() {
                 embedder,
                 extract_signal,
                 watchers,
+                companion: Arc::new(Mutex::new(None)),
                 app_data_dir,
             });
             Ok(())
@@ -1590,6 +1639,9 @@ pub fn run() {
             remove_source,
             sync_source,
             trigger_extraction,
+            start_companion,
+            stop_companion,
+            get_companion_status,
             search_documents,
             list_folders,
             list_documents,

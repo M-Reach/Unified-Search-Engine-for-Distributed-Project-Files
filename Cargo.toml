@@ -10,13 +10,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Software Lab 2026"]
 
 [workspace.dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 extractous = "0.3.0"
 imap = "2.4"
@@ -26,6 +27,7 @@ mime_guess = "2.0"
 native-tls = "0.2"
 notify = "8.0"
 notify-debouncer-mini = "0.6"
+qrcode = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "4.0"
