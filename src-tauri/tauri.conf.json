@@ -4,12 +4,13 @@
   "version": "0.1.0",
   "identifier": "de.tum.ccbe.unified-search",
   "build": {
-    "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeDevCommand": "trunk serve --config ui-leptos/Trunk.toml",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "trunk build --config ui-leptos/Trunk.toml",
     "frontendDist": "../dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "Unified Search Engine",

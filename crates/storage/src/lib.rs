@@ -1,78 +1,17 @@
+//! Embedded multi-model & graph metadata store powered by SurrealDB (SurrealKV / in-memory).
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use serde::{Deserialize, Serialize};
+use surrealdb::engine::any::{self, Any};
+use surrealdb::Surreal;
 use unified_search_core::{
     ChangeEvent, ChangeKind, CoreError, DocumentRecord, FolderRecord, IndexStatus, RemoteItem,
     Result, SourceInfo, SourceKind,
 };
 use uuid::Uuid;
-
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS sources (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    root_path TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    last_synced_at TEXT,
-    sync_cursor TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS folders (
-    id TEXT PRIMARY KEY,
-    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    parent_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
-    external_id TEXT,
-    name TEXT NOT NULL,
-    path TEXT NOT NULL,
-    UNIQUE(source_id, path)
-);
-
-CREATE TABLE IF NOT EXISTS documents (
-    id TEXT PRIMARY KEY,
-    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    source_kind TEXT NOT NULL,
-    folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
-    external_id TEXT,
-    name TEXT NOT NULL,
-    path TEXT NOT NULL,
-    extension TEXT,
-    mime_type TEXT,
-    size_bytes INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT,
-    modified_at TEXT,
-    content_hash TEXT,
-    text_preview TEXT,
-    index_status TEXT NOT NULL DEFAULT 'pending',
-    error_message TEXT,
-    UNIQUE(source_id, path)
-);
-
-CREATE TABLE IF NOT EXISTS source_credentials (
-    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
-    credentials_json TEXT NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS document_embeddings (
-    doc_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
-    model TEXT NOT NULL,
-    dim INTEGER NOT NULL,
-    vector BLOB NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_documents_source ON documents(source_id);
-CREATE INDEX IF NOT EXISTS idx_documents_folder ON documents(folder_id);
-CREATE INDEX IF NOT EXISTS idx_documents_extension ON documents(extension);
-CREATE INDEX IF NOT EXISTS idx_documents_modified ON documents(modified_at);
-CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(index_status);
-CREATE INDEX IF NOT EXISTS idx_folders_source_parent ON folders(source_id, parent_id);
-"#;
 
 #[derive(Debug, Clone, Default)]
 pub struct SyncSummary {
@@ -83,155 +22,230 @@ pub struct SyncSummary {
     pub documents_removed: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSource {
+    source_id: String,
+    name: String,
+    kind: String,
+    root_path: String,
+    enabled: bool,
+    last_synced_at: Option<String>,
+    sync_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredFolder {
+    folder_id: String,
+    source_id: String,
+    parent_id: Option<String>,
+    external_id: Option<String>,
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredDocument {
+    doc_id: String,
+    source_id: String,
+    source_kind: String,
+    folder_id: Option<String>,
+    external_id: Option<String>,
+    name: String,
+    path: String,
+    extension: Option<String>,
+    mime_type: Option<String>,
+    size_bytes: i64,
+    created_at: Option<String>,
+    modified_at: Option<String>,
+    content_hash: Option<String>,
+    text_preview: Option<String>,
+    index_status: String,
+    error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCredential {
+    source_id: String,
+    credentials_json: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredEmbedding {
+    doc_id: String,
+    model: String,
+    dim: i64,
+    vector: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct MetadataStore {
-    pool: SqlitePool,
+    db: Surreal<Any>,
 }
 
 impl MetadataStore {
+    /// Open a persistent embedded SurrealKV database at `db_path`.
     pub async fn connect_file(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let dir = if db_path.extension().is_some() {
+            db_path.with_extension("surrealdb")
+        } else {
+            db_path.to_path_buf()
+        };
+        std::fs::create_dir_all(&dir)?;
 
-        let options = SqliteConnectOptions::new()
-            .filename(db_path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal);
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_with(options)
+        let endpoint = format!("surrealkv://{}", dir.to_string_lossy().replace('\\', "/"));
+        let db = any::connect(&endpoint)
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            .map_err(|e| CoreError::Storage(format!("SurrealKV connect failed: {e}")))?;
 
-        let store = Self { pool };
+        let store = Self { db };
         store.init_schema().await?;
         Ok(store)
     }
 
+    /// Open an isolated in-memory SurrealDB instance for tests.
     pub async fn connect_in_memory() -> Result<Self> {
-        let options = SqliteConnectOptions::from_str("sqlite::memory:")
-            .map_err(|e| CoreError::Storage(e.to_string()))?
-            .foreign_keys(true);
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
+        let db = any::connect("mem://")
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let store = Self { pool };
+            .map_err(|e| CoreError::Storage(format!("SurrealDB mem connect failed: {e}")))?;
+        let store = Self { db };
         store.init_schema().await?;
         Ok(store)
-    }
-
-    pub fn pool(&self) -> &SqlitePool {
-        &self.pool
     }
 
     async fn init_schema(&self) -> Result<()> {
-        sqlx::raw_sql(SCHEMA_SQL)
-            .execute(&self.pool)
+        self.db
+            .use_ns("unified_search")
+            .use_db("main")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        // Safe migration for existing databases created in Step 1/2
-        let _ = sqlx::query("ALTER TABLE documents ADD COLUMN text_preview TEXT")
-            .execute(&self.pool)
-            .await;
+
+        let schema = r#"
+            DEFINE TABLE IF NOT EXISTS sources SCHEMALESS;
+            DEFINE TABLE IF NOT EXISTS folders SCHEMALESS;
+            DEFINE TABLE IF NOT EXISTS documents SCHEMALESS;
+            DEFINE TABLE IF NOT EXISTS source_credentials SCHEMALESS;
+            DEFINE TABLE IF NOT EXISTS document_embeddings SCHEMALESS;
+            DEFINE TABLE IF NOT EXISTS contains TYPE RELATION IN folders OUT documents;
+        "#;
+        self.db
+            .query(schema)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
 
     pub async fn upsert_source(&self, source: &SourceInfo) -> Result<()> {
-        let last_synced = source.last_synced_at.map(|dt| dt.to_rfc3339());
-        sqlx::query(
-            r#"
-            INSERT INTO sources (id, name, kind, root_path, enabled, last_synced_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                root_path = excluded.root_path,
-                enabled = excluded.enabled,
-                last_synced_at = excluded.last_synced_at
-            "#,
-        )
-        .bind(&source.id)
-        .bind(&source.name)
-        .bind(source.kind.as_str())
-        .bind(&source.root_path)
-        .bind(if source.enabled { 1_i64 } else { 0_i64 })
-        .bind(last_synced)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let existing: Option<StoredSource> = self
+            .db
+            .select(("sources", source.id.as_str()))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let rec = StoredSource {
+            source_id: source.id.clone(),
+            name: source.name.clone(),
+            kind: source.kind.as_str().to_string(),
+            root_path: source.root_path.clone(),
+            enabled: source.enabled,
+            last_synced_at: source.last_synced_at.map(|dt| dt.to_rfc3339()),
+            sync_cursor: existing.and_then(|s| s.sync_cursor),
+        };
+
+        let _: Option<StoredSource> = self
+            .db
+            .upsert(("sources", source.id.as_str()))
+            .content(rec)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
 
     pub async fn get_source(&self, source_id: &str) -> Result<Option<SourceInfo>> {
-        let row = sqlx::query(
-            "SELECT id, name, kind, root_path, enabled, last_synced_at FROM sources WHERE id = ?1",
-        )
-        .bind(source_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        Ok(row.map(|r| parse_source_row(&r)))
+        let rec: Option<StoredSource> = self
+            .db
+            .select(("sources", source_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(rec.map(into_source_info))
     }
 
     pub async fn delete_source(&self, source_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM sources WHERE id = ?1")
-            .bind(source_id)
-            .execute(&self.pool)
+        let docs: Vec<StoredDocument> = self
+            .db
+            .select("documents")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        for d in docs.into_iter().filter(|d| d.source_id == source_id) {
+            let _: Option<StoredEmbedding> = self
+                .db
+                .delete(("document_embeddings", d.doc_id.as_str()))
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let _: Option<StoredDocument> = self
+                .db
+                .delete(("documents", d.doc_id.as_str()))
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        let folders: Vec<StoredFolder> = self
+            .db
+            .select("folders")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        for f in folders.into_iter().filter(|f| f.source_id == source_id) {
+            let _: Option<StoredFolder> = self
+                .db
+                .delete(("folders", f.folder_id.as_str()))
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        let _: Option<StoredCredential> = self
+            .db
+            .delete(("source_credentials", source_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let _: Option<StoredSource> = self
+            .db
+            .delete(("sources", source_id))
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
 
     pub async fn list_sources(&self) -> Result<Vec<SourceInfo>> {
-        let rows = sqlx::query(
-            "SELECT id, name, kind, root_path, enabled, last_synced_at FROM sources ORDER BY name ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        Ok(rows.iter().map(parse_source_row).collect())
+        let rows: Vec<StoredSource> = self
+            .db
+            .select("sources")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut list: Vec<SourceInfo> = rows.into_iter().map(into_source_info).collect();
+        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(list)
     }
 
-    /// Synchronize a full scan's folders and documents for `source_id` in a single transaction.
-    /// Unchanged documents (matching `size_bytes` and `modified_at`) keep their existing `index_status`.
     pub async fn sync_source_items(
         &self,
         source_id: &str,
         source_kind: SourceKind,
         items: &[RemoteItem],
     ) -> Result<SyncSummary> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
         let mut summary = SyncSummary::default();
 
-        // 1. Load existing folders (path -> id)
-        let existing_folder_rows =
-            sqlx::query("SELECT id, path FROM folders WHERE source_id = ?1")
-                .bind(source_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        // 1. Existing folders for this source
+        let all_folders: Vec<StoredFolder> = self
+            .db
+            .select("folders")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut folder_id_by_path: HashMap<String, String> = all_folders
+            .into_iter()
+            .filter(|f| f.source_id == source_id)
+            .map(|f| (f.path, f.folder_id))
+            .collect();
 
-        let mut folder_id_by_path: HashMap<String, String> = HashMap::new();
-        for row in existing_folder_rows {
-            let id: String = row.get("id");
-            let path: String = row.get("path");
-            folder_id_by_path.insert(path, id);
-        }
-
-        // Separate folders & files, sorting folders by path length so parents come before children.
         let mut folders: Vec<&RemoteItem> = items.iter().filter(|i| i.is_folder).collect();
         folders.sort_by_key(|f| f.path.len());
         let files: Vec<&RemoteItem> = items.iter().filter(|i| !i.is_folder).collect();
@@ -251,25 +265,21 @@ impl MetadataStore {
                 .and_then(|p| folder_id_by_ext.get(p).or_else(|| folder_id_by_path.get(p)))
                 .cloned();
 
-            sqlx::query(
-                r#"
-                INSERT INTO folders (id, source_id, parent_id, external_id, name, path)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                ON CONFLICT(source_id, path) DO UPDATE SET
-                    parent_id = excluded.parent_id,
-                    external_id = excluded.external_id,
-                    name = excluded.name
-                "#,
-            )
-            .bind(&id)
-            .bind(source_id)
-            .bind(&parent_id)
-            .bind(&folder.external_id)
-            .bind(&folder.name)
-            .bind(&folder.path)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rec = StoredFolder {
+                folder_id: id.clone(),
+                source_id: source_id.to_string(),
+                parent_id,
+                external_id: Some(folder.external_id.clone()),
+                name: folder.name.clone(),
+                path: folder.path.clone(),
+            };
+
+            let _: Option<StoredFolder> = self
+                .db
+                .upsert(("folders", id.as_str()))
+                .content(rec)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
 
             folder_id_by_path.insert(folder.path.clone(), id.clone());
             folder_id_by_ext.insert(folder.external_id.clone(), id);
@@ -277,23 +287,17 @@ impl MetadataStore {
             summary.folders_synced += 1;
         }
 
-        // 2. Load existing documents (path -> (id, size_bytes, modified_at))
-        let existing_doc_rows = sqlx::query(
-            "SELECT id, path, size_bytes, modified_at FROM documents WHERE source_id = ?1",
-        )
-        .bind(source_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let mut existing_docs: HashMap<String, (String, i64, Option<String>)> = HashMap::new();
-        for row in existing_doc_rows {
-            let path: String = row.get("path");
-            existing_docs.insert(
-                path,
-                (row.get("id"), row.get("size_bytes"), row.get("modified_at")),
-            );
-        }
+        // 2. Existing documents for this source
+        let all_docs: Vec<StoredDocument> = self
+            .db
+            .select("documents")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let existing_docs: HashMap<String, StoredDocument> = all_docs
+            .into_iter()
+            .filter(|d| d.source_id == source_id)
+            .map(|d| (d.path.clone(), d))
+            .collect();
 
         let mut seen_doc_paths: HashSet<String> = HashSet::new();
 
@@ -308,129 +312,124 @@ impl MetadataStore {
 
             seen_doc_paths.insert(file.path.clone());
 
-            if let Some((existing_id, old_size, old_mod)) = existing_docs.get(&file.path) {
-                let unchanged = *old_size == file.size_bytes && *old_mod == modified_str;
+            let doc_id = if let Some(existing) = existing_docs.get(&file.path) {
+                let unchanged =
+                    existing.size_bytes == file.size_bytes && existing.modified_at == modified_str;
+                let mut updated = existing.clone();
+                updated.folder_id = folder_id.clone();
+                updated.external_id = Some(file.external_id.clone());
+                updated.name = file.name.clone();
+
                 if unchanged {
-                    // Still keep folder_id/name synced if needed, without resetting index_status
-                    sqlx::query(
-                        "UPDATE documents SET folder_id = ?1, external_id = ?2, name = ?3 WHERE id = ?4",
-                    )
-                    .bind(&folder_id)
-                    .bind(&file.external_id)
-                    .bind(&file.name)
-                    .bind(existing_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
                     summary.documents_unchanged += 1;
                 } else {
-                    sqlx::query(
-                        r#"
-                        UPDATE documents SET
-                            folder_id = ?1,
-                            external_id = ?2,
-                            name = ?3,
-                            extension = ?4,
-                            mime_type = ?5,
-                            size_bytes = ?6,
-                            created_at = ?7,
-                            modified_at = ?8,
-                            content_hash = ?9,
-                            index_status = 'pending',
-                            error_message = NULL
-                        WHERE id = ?10
-                        "#,
-                    )
-                    .bind(&folder_id)
-                    .bind(&file.external_id)
-                    .bind(&file.name)
-                    .bind(&file.extension)
-                    .bind(&file.mime_type)
-                    .bind(file.size_bytes)
-                    .bind(&created_str)
-                    .bind(&modified_str)
-                    .bind(&file.content_hash)
-                    .bind(existing_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    updated.extension = file.extension.clone();
+                    updated.mime_type = file.mime_type.clone();
+                    updated.size_bytes = file.size_bytes;
+                    updated.created_at = created_str;
+                    updated.modified_at = modified_str;
+                    updated.content_hash = file.content_hash.clone();
+                    updated.index_status = "pending".to_string();
+                    updated.error_message = None;
                     summary.documents_updated += 1;
                 }
+
+                let id = updated.doc_id.clone();
+                let _: Option<StoredDocument> = self
+                    .db
+                    .upsert(("documents", id.as_str()))
+                    .content(updated)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                id
             } else {
                 let id = Uuid::new_v4().to_string();
-                sqlx::query(
-                    r#"
-                    INSERT INTO documents (
-                        id, source_id, source_kind, folder_id, external_id,
-                        name, path, extension, mime_type, size_bytes,
-                        created_at, modified_at, content_hash, index_status
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending')
-                    "#,
-                )
-                .bind(&id)
-                .bind(source_id)
-                .bind(source_kind.as_str())
-                .bind(&folder_id)
-                .bind(&file.external_id)
-                .bind(&file.name)
-                .bind(&file.path)
-                .bind(&file.extension)
-                .bind(&file.mime_type)
-                .bind(file.size_bytes)
-                .bind(&created_str)
-                .bind(&modified_str)
-                .bind(&file.content_hash)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let rec = StoredDocument {
+                    doc_id: id.clone(),
+                    source_id: source_id.to_string(),
+                    source_kind: source_kind.as_str().to_string(),
+                    folder_id: folder_id.clone(),
+                    external_id: Some(file.external_id.clone()),
+                    name: file.name.clone(),
+                    path: file.path.clone(),
+                    extension: file.extension.clone(),
+                    mime_type: file.mime_type.clone(),
+                    size_bytes: file.size_bytes,
+                    created_at: created_str,
+                    modified_at: modified_str,
+                    content_hash: file.content_hash.clone(),
+                    text_preview: None,
+                    index_status: "pending".to_string(),
+                    error_message: None,
+                };
+                let _: Option<StoredDocument> = self
+                    .db
+                    .upsert(("documents", id.as_str()))
+                    .content(rec)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
                 summary.documents_added += 1;
+                id
+            };
+
+            // Create SurrealDB graph relation: folders:⟨folder_id⟩ -> contains -> documents:⟨doc_id⟩
+            if let Some(fid) = &folder_id {
+                let _ = self
+                    .db
+                    .query("RELATE type::thing('folders', $fid)->contains->type::thing('documents', $did)")
+                    .bind(("fid", fid.clone()))
+                    .bind(("did", doc_id))
+                    .await;
             }
         }
 
-        // 3. Remove documents that no longer exist in the source
-        for (old_path, (old_id, _, _)) in &existing_docs {
+        // 3. Remove stale documents
+        for (old_path, old_doc) in &existing_docs {
             if !seen_doc_paths.contains(old_path) {
-                sqlx::query("DELETE FROM documents WHERE id = ?1")
-                    .bind(old_id)
-                    .execute(&mut *tx)
+                let _: Option<StoredEmbedding> = self
+                    .db
+                    .delete(("document_embeddings", old_doc.doc_id.as_str()))
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let _: Option<StoredDocument> = self
+                    .db
+                    .delete(("documents", old_doc.doc_id.as_str()))
                     .await
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
                 summary.documents_removed += 1;
             }
         }
 
-        // 4. Remove folders that no longer exist in the source (deepest paths first)
-        let mut stale_folders: Vec<(String, String)> = folder_id_by_path
-            .into_iter()
-            .filter(|(path, _)| !seen_folder_paths.contains(path))
-            .collect();
-        stale_folders.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        for (_, stale_id) in stale_folders {
-            sqlx::query("DELETE FROM folders WHERE id = ?1")
-                .bind(&stale_id)
-                .execute(&mut *tx)
+        // 4. Remove stale folders
+        for (old_path, stale_id) in folder_id_by_path {
+            if !seen_folder_paths.contains(&old_path) {
+                let _: Option<StoredFolder> = self
+                    .db
+                    .delete(("folders", stale_id.as_str()))
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+        }
+
+        // 5. Update last_synced_at
+        if let Some(mut src) = self
+            .db
+            .select::<Option<StoredSource>>(("sources", source_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        {
+            src.last_synced_at = Some(Utc::now().to_rfc3339());
+            let _: Option<StoredSource> = self
+                .db
+                .upsert(("sources", source_id))
+                .content(src)
                 .await
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
 
-        // 5. Update last_synced_at
-        let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE sources SET last_synced_at = ?1 WHERE id = ?2")
-            .bind(now)
-            .bind(source_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
         Ok(summary)
     }
 
-    /// Apply a single incremental change event from a live file watcher or cloud delta API.
     pub async fn apply_change_event(
         &self,
         source_kind: SourceKind,
@@ -438,96 +437,100 @@ impl MetadataStore {
     ) -> Result<()> {
         match event.kind {
             ChangeKind::Deleted => {
-                sqlx::query("DELETE FROM documents WHERE source_id = ?1 AND path = ?2")
-                    .bind(&event.source_id)
-                    .bind(&event.path)
-                    .execute(&self.pool)
+                let docs: Vec<StoredDocument> = self
+                    .db
+                    .select("documents")
                     .await
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-                sqlx::query("DELETE FROM folders WHERE source_id = ?1 AND path = ?2")
-                    .bind(&event.source_id)
-                    .bind(&event.path)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                for d in docs
+                    .into_iter()
+                    .filter(|d| d.source_id == event.source_id && d.path == event.path)
+                {
+                    let _: Option<StoredEmbedding> = self
+                        .db
+                        .delete(("document_embeddings", d.doc_id.as_str()))
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    let _: Option<StoredDocument> = self
+                        .db
+                        .delete(("documents", d.doc_id.as_str()))
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                }
             }
             ChangeKind::Created | ChangeKind::Modified | ChangeKind::Renamed => {
                 if let Some(item) = &event.item {
-                    if item.is_folder {
-                        let parent_id = self
-                            .find_folder_id_by_path(
-                                &event.source_id,
-                                item.parent_external_id.as_deref(),
-                            )
-                            .await?;
-                        let id = Uuid::new_v4().to_string();
-                        sqlx::query(
-                            r#"
-                            INSERT INTO folders (id, source_id, parent_id, external_id, name, path)
-                            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                            ON CONFLICT(source_id, path) DO UPDATE SET
-                                parent_id = excluded.parent_id,
-                                name = excluded.name
-                            "#,
-                        )
-                        .bind(&id)
-                        .bind(&event.source_id)
-                        .bind(&parent_id)
-                        .bind(&item.external_id)
-                        .bind(&item.name)
-                        .bind(&item.path)
-                        .execute(&self.pool)
+                    let folders: Vec<StoredFolder> = self
+                        .db
+                        .select("folders")
                         .await
                         .map_err(|e| CoreError::Storage(e.to_string()))?;
-                    } else {
-                        let folder_id = self
-                            .find_folder_id_by_path(
-                                &event.source_id,
-                                item.parent_external_id.as_deref(),
-                            )
-                            .await?;
-                        let id = Uuid::new_v4().to_string();
-                        let created_str = item.created_at.map(|dt| dt.to_rfc3339());
-                        let modified_str = item.modified_at.map(|dt| dt.to_rfc3339());
+                    let parent_id = item.parent_external_id.as_deref().and_then(|p| {
+                        folders
+                            .iter()
+                            .find(|f| {
+                                f.source_id == event.source_id
+                                    && (f.path == p || f.external_id.as_deref() == Some(p))
+                            })
+                            .map(|f| f.folder_id.clone())
+                    });
 
-                        sqlx::query(
-                            r#"
-                            INSERT INTO documents (
-                                id, source_id, source_kind, folder_id, external_id,
-                                name, path, extension, mime_type, size_bytes,
-                                created_at, modified_at, content_hash, index_status
-                            )
-                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending')
-                            ON CONFLICT(source_id, path) DO UPDATE SET
-                                folder_id = excluded.folder_id,
-                                external_id = excluded.external_id,
-                                name = excluded.name,
-                                extension = excluded.extension,
-                                mime_type = excluded.mime_type,
-                                size_bytes = excluded.size_bytes,
-                                modified_at = excluded.modified_at,
-                                content_hash = excluded.content_hash,
-                                index_status = 'pending',
-                                error_message = NULL
-                            "#,
-                        )
-                        .bind(&id)
-                        .bind(&event.source_id)
-                        .bind(source_kind.as_str())
-                        .bind(&folder_id)
-                        .bind(&item.external_id)
-                        .bind(&item.name)
-                        .bind(&item.path)
-                        .bind(&item.extension)
-                        .bind(&item.mime_type)
-                        .bind(item.size_bytes)
-                        .bind(&created_str)
-                        .bind(&modified_str)
-                        .bind(&item.content_hash)
-                        .execute(&self.pool)
-                        .await
-                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    if item.is_folder {
+                        let id = folders
+                            .iter()
+                            .find(|f| f.source_id == event.source_id && f.path == item.path)
+                            .map(|f| f.folder_id.clone())
+                            .unwrap_or_else(|| Uuid::new_v4().to_string());
+                        let rec = StoredFolder {
+                            folder_id: id.clone(),
+                            source_id: event.source_id.clone(),
+                            parent_id,
+                            external_id: Some(item.external_id.clone()),
+                            name: item.name.clone(),
+                            path: item.path.clone(),
+                        };
+                        let _: Option<StoredFolder> = self
+                            .db
+                            .upsert(("folders", id.as_str()))
+                            .content(rec)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    } else {
+                        let docs: Vec<StoredDocument> = self
+                            .db
+                            .select("documents")
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        let id = docs
+                            .iter()
+                            .find(|d| d.source_id == event.source_id && d.path == item.path)
+                            .map(|d| d.doc_id.clone())
+                            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+                        let rec = StoredDocument {
+                            doc_id: id.clone(),
+                            source_id: event.source_id.clone(),
+                            source_kind: source_kind.as_str().to_string(),
+                            folder_id: parent_id,
+                            external_id: Some(item.external_id.clone()),
+                            name: item.name.clone(),
+                            path: item.path.clone(),
+                            extension: item.extension.clone(),
+                            mime_type: item.mime_type.clone(),
+                            size_bytes: item.size_bytes,
+                            created_at: item.created_at.map(|dt| dt.to_rfc3339()),
+                            modified_at: item.modified_at.map(|dt| dt.to_rfc3339()),
+                            content_hash: item.content_hash.clone(),
+                            text_preview: None,
+                            index_status: "pending".to_string(),
+                            error_message: None,
+                        };
+                        let _: Option<StoredDocument> = self
+                            .db
+                            .upsert(("documents", id.as_str()))
+                            .content(rec)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
                     }
                 }
             }
@@ -535,57 +538,28 @@ impl MetadataStore {
         Ok(())
     }
 
-    async fn find_folder_id_by_path(
-        &self,
-        source_id: &str,
-        parent_path: Option<&str>,
-    ) -> Result<Option<String>> {
-        let Some(path) = parent_path else {
-            return Ok(None);
-        };
-        let id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM folders WHERE source_id = ?1 AND (path = ?2 OR external_id = ?2)",
-        )
-        .bind(source_id)
-        .bind(path)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(id)
-    }
-
     pub async fn list_folders(&self, source_id: Option<&str>) -> Result<Vec<FolderRecord>> {
-        let rows = if let Some(sid) = source_id {
-            sqlx::query(
-                "SELECT id, source_id, parent_id, external_id, name, path FROM folders WHERE source_id = ?1 ORDER BY path ASC",
-            )
-            .bind(sid)
-            .fetch_all(&self.pool)
+        let rows: Vec<StoredFolder> = self
+            .db
+            .select("folders")
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?
-        } else {
-            sqlx::query(
-                "SELECT id, source_id, parent_id, external_id, name, path FROM folders ORDER BY path ASC",
-            )
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?
-        };
-
-        Ok(rows
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out: Vec<FolderRecord> = rows
             .into_iter()
-            .map(|r| FolderRecord {
-                id: r.get("id"),
-                source_id: r.get("source_id"),
-                parent_id: r.get("parent_id"),
-                external_id: r.get("external_id"),
-                name: r.get("name"),
-                path: r.get("path"),
+            .filter(|f| source_id.is_none_or(|sid| f.source_id == sid))
+            .map(|f| FolderRecord {
+                id: f.folder_id,
+                source_id: f.source_id,
+                parent_id: f.parent_id,
+                external_id: f.external_id,
+                name: f.name,
+                path: f.path,
             })
-            .collect())
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
     }
 
-    /// List documents with optional filtering by source, source kind, folder, extension, or filename substring.
     pub async fn list_documents(
         &self,
         source_id: Option<&str>,
@@ -595,65 +569,63 @@ impl MetadataStore {
         search_text: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DocumentRecord>> {
-        let pattern = search_text
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_lowercase()));
+        let rows: Vec<StoredDocument> = self
+            .db
+            .select("documents")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
 
+        let needle = search_text
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
         let ext_norm = extension
             .map(|e| e.trim().trim_start_matches('.').to_lowercase())
             .filter(|e| !e.is_empty());
-
         let kind_str = source_kind.map(|k| k.as_str());
 
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                id, source_id, source_kind, folder_id, external_id,
-                name, path, extension, mime_type, size_bytes,
-                created_at, modified_at, content_hash, text_preview, index_status, error_message
-            FROM documents
-            WHERE (?1 IS NULL OR source_id = ?1)
-              AND (?2 IS NULL OR source_kind = ?2)
-              AND (?3 IS NULL OR folder_id = ?3)
-              AND (?4 IS NULL OR LOWER(extension) = ?4)
-              AND (?5 IS NULL OR LOWER(name) LIKE ?5 OR LOWER(path) LIKE ?5 OR LOWER(COALESCE(text_preview, '')) LIKE ?5)
-            ORDER BY modified_at DESC, name ASC
-            LIMIT ?6
-            "#,
-        )
-        .bind(source_id)
-        .bind(kind_str)
-        .bind(folder_id)
-        .bind(ext_norm)
-        .bind(pattern)
-        .bind(limit.max(1))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut docs: Vec<DocumentRecord> = rows
+            .into_iter()
+            .filter(|d| source_id.is_none_or(|sid| d.source_id == sid))
+            .filter(|d| kind_str.is_none_or(|k| d.source_kind == k))
+            .filter(|d| folder_id.is_none_or(|fid| d.folder_id.as_deref() == Some(fid)))
+            .filter(|d| {
+                ext_norm.as_deref().is_none_or(|ext| {
+                    d.extension
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                })
+            })
+            .filter(|d| {
+                needle.as_deref().is_none_or(|q| {
+                    d.name.to_lowercase().contains(q)
+                        || d.path.to_lowercase().contains(q)
+                        || d.text_preview
+                            .as_deref()
+                            .is_some_and(|p| p.to_lowercase().contains(q))
+                })
+            })
+            .map(into_document_record)
+            .collect();
 
-        Ok(rows.iter().map(parse_document_row).collect())
+        docs.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then(a.name.cmp(&b.name)));
+        docs.truncate(limit.max(1) as usize);
+        Ok(docs)
     }
 
     pub async fn list_pending_documents(&self, limit: i64) -> Result<Vec<DocumentRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                id, source_id, source_kind, folder_id, external_id,
-                name, path, extension, mime_type, size_bytes,
-                created_at, modified_at, content_hash, text_preview, index_status, error_message
-            FROM documents
-            WHERE index_status = 'pending'
-            ORDER BY modified_at DESC, name ASC
-            LIMIT ?1
-            "#,
-        )
-        .bind(limit.max(1))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        Ok(rows.iter().map(parse_document_row).collect())
+        let rows: Vec<StoredDocument> = self
+            .db
+            .select("documents")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut docs: Vec<DocumentRecord> = rows
+            .into_iter()
+            .filter(|d| d.index_status == "pending")
+            .map(into_document_record)
+            .collect();
+        docs.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+        docs.truncate(limit.max(1) as usize);
+        Ok(docs)
     }
 
     pub async fn mark_document_extracted(
@@ -663,144 +635,153 @@ impl MetadataStore {
         detected_mime: Option<&str>,
         status: IndexStatus,
     ) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE documents
-            SET text_preview = ?1,
-                mime_type = COALESCE(mime_type, ?2),
-                index_status = ?3,
-                error_message = NULL
-            WHERE id = ?4
-            "#,
-        )
-        .bind(text_preview)
-        .bind(detected_mime)
-        .bind(status.as_str())
-        .bind(doc_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if let Some(mut doc) = self
+            .db
+            .select::<Option<StoredDocument>>(("documents", doc_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        {
+            doc.text_preview = Some(text_preview.to_string());
+            if doc.mime_type.is_none() {
+                doc.mime_type = detected_mime.map(ToString::to_string);
+            }
+            doc.index_status = status.as_str().to_string();
+            doc.error_message = None;
+            let _: Option<StoredDocument> = self
+                .db
+                .upsert(("documents", doc_id))
+                .content(doc)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
     pub async fn mark_document_skipped(&self, doc_id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE documents SET index_status = 'skipped', error_message = NULL WHERE id = ?1",
-        )
-        .bind(doc_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if let Some(mut doc) = self
+            .db
+            .select::<Option<StoredDocument>>(("documents", doc_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        {
+            doc.index_status = "skipped".to_string();
+            doc.error_message = None;
+            let _: Option<StoredDocument> = self
+                .db
+                .upsert(("documents", doc_id))
+                .content(doc)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
     pub async fn mark_document_failed(&self, doc_id: &str, error: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE documents SET index_status = 'failed', error_message = ?1 WHERE id = ?2",
-        )
-        .bind(error)
-        .bind(doc_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if let Some(mut doc) = self
+            .db
+            .select::<Option<StoredDocument>>(("documents", doc_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        {
+            doc.index_status = "failed".to_string();
+            doc.error_message = Some(error.to_string());
+            let _: Option<StoredDocument> = self
+                .db
+                .upsert(("documents", doc_id))
+                .content(doc)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
-    /// Fetch multiple documents by ID (used to hydrate Tantivy search hits).
-    pub async fn get_documents_by_ids(&self, ids: &[String]) -> Result<HashMap<String, DocumentRecord>> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let placeholders = (1..=ids.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            r#"
-            SELECT
-                id, source_id, source_kind, folder_id, external_id,
-                name, path, extension, mime_type, size_bytes,
-                created_at, modified_at, content_hash, text_preview, index_status, error_message
-            FROM documents
-            WHERE id IN ({placeholders})
-            "#
-        );
-        let mut query = sqlx::query(&sql);
+    pub async fn get_documents_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, DocumentRecord>> {
+        let mut map = HashMap::with_capacity(ids.len());
         for id in ids {
-            query = query.bind(id);
-        }
-        let rows = query
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let mut map = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let doc = parse_document_row(&row);
-            map.insert(doc.id.clone(), doc);
+            if let Some(doc) = self
+                .db
+                .select::<Option<StoredDocument>>(("documents", id.as_str()))
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+            {
+                map.insert(id.clone(), into_document_record(doc));
+            }
         }
         Ok(map)
     }
 
-    /// Reset previously indexed documents back to `pending` (e.g., when rebuilding an empty Tantivy index).
     pub async fn reset_indexed_to_pending(&self) -> Result<u64> {
-        let res = sqlx::query(
-            "UPDATE documents SET index_status = 'pending' WHERE index_status = 'indexed'",
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(res.rows_affected())
+        let rows: Vec<StoredDocument> = self
+            .db
+            .select("documents")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut count = 0u64;
+        for mut doc in rows.into_iter().filter(|d| d.index_status == "indexed") {
+            let id = doc.doc_id.clone();
+            doc.index_status = "pending".to_string();
+            let _: Option<StoredDocument> = self
+                .db
+                .upsert(("documents", id.as_str()))
+                .content(doc)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub async fn save_credentials(&self, source_id: &str, credentials_json: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        sqlx::query(
-            r#"
-            INSERT INTO source_credentials (source_id, credentials_json, updated_at)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT(source_id) DO UPDATE SET
-                credentials_json = excluded.credentials_json,
-                updated_at = excluded.updated_at
-            "#,
-        )
-        .bind(source_id)
-        .bind(credentials_json)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rec = StoredCredential {
+            source_id: source_id.to_string(),
+            credentials_json: credentials_json.to_string(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let _: Option<StoredCredential> = self
+            .db
+            .upsert(("source_credentials", source_id))
+            .content(rec)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
 
     pub async fn get_credentials(&self, source_id: &str) -> Result<Option<String>> {
-        let val: Option<String> = sqlx::query_scalar(
-            "SELECT credentials_json FROM source_credentials WHERE source_id = ?1",
-        )
-        .bind(source_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(val)
+        let rec: Option<StoredCredential> = self
+            .db
+            .select(("source_credentials", source_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(rec.map(|c| c.credentials_json))
     }
 
     pub async fn get_sync_cursor(&self, source_id: &str) -> Result<Option<String>> {
-        let val: Option<Option<String>> =
-            sqlx::query_scalar("SELECT sync_cursor FROM sources WHERE id = ?1")
-                .bind(source_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(val.flatten())
+        let rec: Option<StoredSource> = self
+            .db
+            .select(("sources", source_id))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(rec.and_then(|s| s.sync_cursor))
     }
 
     pub async fn set_sync_cursor(&self, source_id: &str, cursor: Option<&str>) -> Result<()> {
-        sqlx::query("UPDATE sources SET sync_cursor = ?1 WHERE id = ?2")
-            .bind(cursor)
-            .bind(source_id)
-            .execute(&self.pool)
+        if let Some(mut src) = self
+            .db
+            .select::<Option<StoredSource>>(("sources", source_id))
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        {
+            src.sync_cursor = cursor.map(ToString::to_string);
+            let _: Option<StoredSource> = self
+                .db
+                .upsert(("sources", source_id))
+                .content(src)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -811,27 +792,21 @@ impl MetadataStore {
         dim: i64,
         vector_bytes: &[u8],
     ) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO document_embeddings (doc_id, model, dim, vector)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(doc_id) DO UPDATE SET
-                model = excluded.model,
-                dim = excluded.dim,
-                vector = excluded.vector
-            "#,
-        )
-        .bind(doc_id)
-        .bind(model)
-        .bind(dim)
-        .bind(vector_bytes)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rec = StoredEmbedding {
+            doc_id: doc_id.to_string(),
+            model: model.to_string(),
+            dim,
+            vector: vector_bytes.to_vec(),
+        };
+        let _: Option<StoredEmbedding> = self
+            .db
+            .upsert(("document_embeddings", doc_id))
+            .content(rec)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
 
-    /// Load stored document embeddings matching optional metadata filters for semantic / hybrid search.
     pub async fn load_embeddings_filtered(
         &self,
         source_id: Option<&str>,
@@ -839,97 +814,80 @@ impl MetadataStore {
         extension: Option<&str>,
         modified_after: Option<DateTime<Utc>>,
     ) -> Result<Vec<(String, Vec<u8>)>> {
-        let kind_str = source_kind.map(|k| k.as_str());
-        let ext_norm = extension
-            .map(|e| e.trim().trim_start_matches('.').to_lowercase())
-            .filter(|e| !e.is_empty());
-        let after_str = modified_after.map(|dt| dt.to_rfc3339());
-
-        let rows = sqlx::query(
-            r#"
-            SELECT e.doc_id, e.vector
-            FROM document_embeddings e
-            INNER JOIN documents d ON d.id = e.doc_id
-            WHERE (?1 IS NULL OR d.source_id = ?1)
-              AND (?2 IS NULL OR d.source_kind = ?2)
-              AND (?3 IS NULL OR LOWER(d.extension) = ?3)
-              AND (?4 IS NULL OR d.modified_at >= ?4)
-            "#,
-        )
-        .bind(source_id)
-        .bind(kind_str)
-        .bind(ext_norm)
-        .bind(after_str)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        Ok(rows
+        let docs = self
+            .list_documents(source_id, source_kind, None, extension, None, 10_000)
+            .await?;
+        let allowed_ids: HashSet<String> = docs
             .into_iter()
-            .map(|r| (r.get::<String, _>("doc_id"), r.get::<Vec<u8>, _>("vector")))
+            .filter(|d| {
+                modified_after.is_none_or(|after| d.modified_at.is_some_and(|m| m >= after))
+            })
+            .map(|d| d.id)
+            .collect();
+
+        let embeddings: Vec<StoredEmbedding> = self
+            .db
+            .select("document_embeddings")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(embeddings
+            .into_iter()
+            .filter(|e| allowed_ids.contains(&e.doc_id))
+            .map(|e| (e.doc_id, e.vector))
             .collect())
     }
 
     pub async fn counts(&self) -> Result<(i64, i64, i64)> {
-        let sources_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sources")
-            .fetch_one(&self.pool)
+        let sources: Vec<StoredSource> = self
+            .db
+            .select("sources")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let documents_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents")
-            .fetch_one(&self.pool)
+        let docs: Vec<StoredDocument> = self
+            .db
+            .select("documents")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let indexed_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE index_status = 'indexed'")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        Ok((sources_count, documents_count, indexed_count))
+        let indexed = docs.iter().filter(|d| d.index_status == "indexed").count() as i64;
+        Ok((sources.len() as i64, docs.len() as i64, indexed))
     }
 }
 
-fn parse_dt(val: Option<String>) -> Option<DateTime<Utc>> {
-    val.as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+fn parse_dt(val: Option<&str>) -> Option<DateTime<Utc>> {
+    val.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn parse_source_row(row: &sqlx::sqlite::SqliteRow) -> SourceInfo {
-    let kind_str: String = row.get("kind");
-    let enabled_int: i64 = row.get("enabled");
+fn into_source_info(s: StoredSource) -> SourceInfo {
     SourceInfo {
-        id: row.get("id"),
-        name: row.get("name"),
-        kind: SourceKind::from_str_lossy(&kind_str),
-        root_path: row.get("root_path"),
-        enabled: enabled_int != 0,
-        last_synced_at: parse_dt(row.get("last_synced_at")),
+        id: s.source_id,
+        name: s.name,
+        kind: SourceKind::from_str_lossy(&s.kind),
+        root_path: s.root_path,
+        enabled: s.enabled,
+        last_synced_at: parse_dt(s.last_synced_at.as_deref()),
     }
 }
 
-fn parse_document_row(row: &sqlx::sqlite::SqliteRow) -> DocumentRecord {
-    let kind_str: String = row.get("source_kind");
-    let status_str: String = row.get("index_status");
+fn into_document_record(d: StoredDocument) -> DocumentRecord {
     DocumentRecord {
-        id: row.get("id"),
-        source_id: row.get("source_id"),
-        source_kind: SourceKind::from_str_lossy(&kind_str),
-        folder_id: row.get("folder_id"),
-        external_id: row.get("external_id"),
-        name: row.get("name"),
-        path: row.get("path"),
-        extension: row.get("extension"),
-        mime_type: row.get("mime_type"),
-        size_bytes: row.get("size_bytes"),
-        created_at: parse_dt(row.get("created_at")),
-        modified_at: parse_dt(row.get("modified_at")),
-        content_hash: row.get("content_hash"),
-        text_preview: row.get("text_preview"),
-        index_status: IndexStatus::from_str_lossy(&status_str),
-        error_message: row.get("error_message"),
+        id: d.doc_id,
+        source_id: d.source_id,
+        source_kind: SourceKind::from_str_lossy(&d.source_kind),
+        folder_id: d.folder_id,
+        external_id: d.external_id,
+        name: d.name,
+        path: d.path,
+        extension: d.extension,
+        mime_type: d.mime_type,
+        size_bytes: d.size_bytes,
+        created_at: parse_dt(d.created_at.as_deref()),
+        modified_at: parse_dt(d.modified_at.as_deref()),
+        content_hash: d.content_hash,
+        text_preview: d.text_preview,
+        index_status: IndexStatus::from_str_lossy(&d.index_status),
+        error_message: d.error_message,
     }
 }
 
@@ -1008,7 +966,6 @@ mod tests {
         assert_eq!(first.folders_synced, 1);
         assert_eq!(first.documents_added, 1);
 
-        // Re-sync unchanged -> 1 unchanged, 0 added/updated
         let second = store
             .sync_source_items("src-1", SourceKind::LocalFs, &items)
             .await
@@ -1016,7 +973,6 @@ mod tests {
         assert_eq!(second.documents_unchanged, 1);
         assert_eq!(second.documents_added, 0);
 
-        // Remove file -> 1 removed
         let third = store
             .sync_source_items("src-1", SourceKind::LocalFs, &items[..1])
             .await

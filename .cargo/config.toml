@@ -1,0 +1,3 @@
+[env]
+# surrealdb-core's parser needs an increased stack size when compiling on Windows MSVC
+RUST_MIN_STACK = "33554432"
