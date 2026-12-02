@@ -1,0 +1,111 @@
+# Unified Search Engine for Distributed Project Files
+
+A cross-platform desktop application (**Tauri 2.0 + Rust + Svelte 5**) that creates a unified, searchable full-text index across distributed AEC-O project file sources (**Local Filesystem** and **Box Cloud**), inspired by SpaceDrive's Virtual Distributed Filesystem.
+
+---
+
+## Key Features
+
+- **Multi-Source Connectors (Trait-based Plugin System):**
+  - **Local Filesystem (`local_fs`):** Recursive directory scanning (`walkdir`), MIME & metadata extraction, and live debounced file watching (`notify`).
+  - **Box Cloud (`box_api`):** OAuth 2.0 browser flow with local loopback callback (`http://127.0.0.1:42813/callback`), quick Developer Token mode, paginated folder sync, on-demand file download for extraction, and periodic Box Events API delta polling.
+- **Document Text Extraction (`extractous`):**
+  - Extracts text and metadata from PDFs, Word (`.doc`/`.docx`), Excel (`.xls`/`.xlsx`), PowerPoint, Markdown, CSV, JSON, XML, `.ids`, `.ifc`, and source files on a non-blocking background worker pool.
+  - Skips binary media/archives cleanly while still keeping them searchable by filename.
+- **Full-Text & Fuzzy Search (`tantivy`):**
+  - BM25 relevance ranking with boosted filename (3x) and path (1.5x) fields.
+  - Typo-tolerant **fuzzy matching** (Levenshtein distance 1 with transpositions), highlighted match snippets, and faceted filtering by **source**, **file type**, and **modified date**.
+- **Hybrid Explorer + Search-First UI (`Svelte 5 + Tailwind CSS`):**
+  - 3-pane layout: recursive expandable folder tree sidebar, ranked results/explorer list, and metadata + extracted text preview pane with **Open / Open in Box**, **Copy Path**, and **Show in Explorer** actions.
+  - Keyboard shortcuts: `Ctrl+K` (focus search), `↑`/`↓` (navigate documents), `Esc` (clear search / close modal).
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TB
+    UI["Desktop UI (Tauri 2.0 + Svelte 5 + Tailwind)"]
+    IPC["Tauri IPC Commands & Live Events (src-tauri)"]
+    Core["crates/core (Models + Connector Trait)"]
+    Local["LocalFsConnector (walkdir + notify)"]
+    Box["BoxConnector (OAuth 2.0 + REST + Events)"]
+    Ext["crates/extractor (Extractous)"]
+    Search["crates/search (Tantivy Full-Text + Fuzzy)"]
+    DB["crates/storage (SQLite WAL Metadata & Credentials)"]
+
+    UI <--> IPC
+    IPC --> Local
+    IPC --> Box
+    IPC --> Ext
+    IPC --> Search
+    IPC --> DB
+    Local -.-> Core
+    Box -.-> Core
+    Ext --> Search
+    Ext --> DB
+```
+
+### Workspace Layout
+
+| Path | Role |
+| --- | --- |
+| `src/` | Svelte 5 + TypeScript + Tailwind CSS frontend (`App.svelte`, `lib/FolderTree.svelte`, `lib/types.ts`) |
+| `src-tauri/` | Tauri 2.0 app host, IPC commands, background extraction/indexing worker, live watchers, Box delta poller, and E2E test |
+| `crates/core/` | Shared domain models (`SourceInfo`, `FolderRecord`, `DocumentRecord`, `SearchQuery`, `SearchHit`) and the `Connector` trait |
+| `crates/storage/` | Embedded SQLite (`sqlx`, WAL mode) for sources, folder trees, document metadata, text previews, sync cursors, and credentials |
+| `crates/connectors/` | `LocalFsConnector` (scanner + `notify` watcher) and `BoxConnector` (OAuth 2.0 + Box REST & Events API) |
+| `crates/extractor/` | `ExtractousExtractor` wrapper for PDF/Office/text extraction and preview generation |
+| `crates/search/` | `TantivySearchEngine` schema, incremental indexing, fuzzy query builder, faceted filters, and snippet highlighting |
+
+---
+
+## Getting Started
+
+### Prerequisites
+- **Rust** (stable toolchain; on Windows, MSVC Build Tools + Windows 10/11 SDK)
+- **Node.js** (v20+) & **pnpm**
+- **WebView2** (preinstalled on Windows 10/11; WebKitGTK on Linux; WebKit on macOS)
+
+### Run in Development
+```bash
+pnpm install
+pnpm tauri dev
+```
+
+### Build Production Bundle
+```bash
+pnpm tauri build
+```
+
+### Run Tests & Type Checks
+```bash
+# Rust unit + end-to-end pipeline integration tests
+cargo test --workspace
+
+# Svelte / TypeScript diagnostics & production frontend bundle
+pnpm check
+pnpm build
+```
+
+---
+
+## Connecting Box Cloud
+
+Click **+ Box** in the Sources sidebar and choose either method:
+
+1. **OAuth 2.0 (Recommended):**
+   - Create a **Custom App** (User Authentication / OAuth 2.0) in the [Box Developer Console](https://app.box.com/developers/console).
+   - Under **Configuration → OAuth 2.0 Redirect URI**, add:
+     ```
+     http://127.0.0.1:42813/callback
+     ```
+   - Copy your **Client ID** and **Client Secret** into the **Connect Box Cloud** modal and click **Sign in with Box**.
+   - Approve access in your browser—tokens are stored locally and refreshed automatically.
+2. **Developer Token (Quick Test):**
+   - In Box Developer Console → **Configuration → Developer Token**, click **Generate Developer Token** (valid for 60 minutes) and paste it into the **Developer Token** tab.
+
+---
+
+## Course Context
+Built for **Software Lab 2026**, Chair of Computing in Civil and Building Engineering (CCBE), Technical University of Munich (TUM).

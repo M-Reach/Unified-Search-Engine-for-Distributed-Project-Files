@@ -665,6 +665,7 @@ async fn list_folders(
 async fn list_documents(
     state: State<'_, AppState>,
     source_id: Option<String>,
+    source_kind: Option<SourceKind>,
     folder_id: Option<String>,
     extension: Option<String>,
     search_text: Option<String>,
@@ -674,6 +675,7 @@ async fn list_documents(
         .store
         .list_documents(
             source_id.as_deref(),
+            source_kind,
             folder_id.as_deref(),
             extension.as_deref(),
             search_text.as_deref(),

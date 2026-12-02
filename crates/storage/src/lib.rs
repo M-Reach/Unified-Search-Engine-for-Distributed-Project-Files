@@ -578,10 +578,11 @@ impl MetadataStore {
             .collect())
     }
 
-    /// List documents with optional filtering by source, folder, extension, or filename substring.
+    /// List documents with optional filtering by source, source kind, folder, extension, or filename substring.
     pub async fn list_documents(
         &self,
         source_id: Option<&str>,
+        source_kind: Option<SourceKind>,
         folder_id: Option<&str>,
         extension: Option<&str>,
         search_text: Option<&str>,
@@ -596,6 +597,8 @@ impl MetadataStore {
             .map(|e| e.trim().trim_start_matches('.').to_lowercase())
             .filter(|e| !e.is_empty());
 
+        let kind_str = source_kind.map(|k| k.as_str());
+
         let rows = sqlx::query(
             r#"
             SELECT
@@ -604,14 +607,16 @@ impl MetadataStore {
                 created_at, modified_at, content_hash, text_preview, index_status, error_message
             FROM documents
             WHERE (?1 IS NULL OR source_id = ?1)
-              AND (?2 IS NULL OR folder_id = ?2)
-              AND (?3 IS NULL OR LOWER(extension) = ?3)
-              AND (?4 IS NULL OR LOWER(name) LIKE ?4 OR LOWER(path) LIKE ?4 OR LOWER(COALESCE(text_preview, '')) LIKE ?4)
+              AND (?2 IS NULL OR source_kind = ?2)
+              AND (?3 IS NULL OR folder_id = ?3)
+              AND (?4 IS NULL OR LOWER(extension) = ?4)
+              AND (?5 IS NULL OR LOWER(name) LIKE ?5 OR LOWER(path) LIKE ?5 OR LOWER(COALESCE(text_preview, '')) LIKE ?5)
             ORDER BY modified_at DESC, name ASC
-            LIMIT ?5
+            LIMIT ?6
             "#,
         )
         .bind(source_id)
+        .bind(kind_str)
         .bind(folder_id)
         .bind(ext_norm)
         .bind(pattern)
@@ -946,7 +951,7 @@ mod tests {
         assert_eq!(third.documents_removed, 1);
         assert_eq!(
             store
-                .list_documents(Some("src-1"), None, None, None, 50)
+                .list_documents(Some("src-1"), None, None, None, None, 50)
                 .await
                 .unwrap()
                 .len(),

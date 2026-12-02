@@ -20,8 +20,10 @@
     Sparkles,
     X,
   } from "lucide-svelte";
+  import FolderTree from "./lib/FolderTree.svelte";
   import type {
     SourceInfo,
+    SourceKind,
     FolderRecord,
     DocumentRecord,
     SearchHit,
@@ -36,6 +38,7 @@
   let query = $state("");
   let fuzzy = $state(true);
   let dateFilter = $state<DateFilter>("any");
+  let sourceKindFilter = $state<SourceKind | "all">("all");
   let sources = $state<SourceInfo[]>([]);
   let folders = $state<FolderRecord[]>([]);
   let documents = $state<DocumentRecord[]>([]);
@@ -115,7 +118,7 @@
           text: trimmed,
           filters: {
             source_ids: selectedSourceId ? [selectedSourceId] : [],
-            source_kinds: [],
+            source_kinds: sourceKindFilter === "all" ? [] : [sourceKindFilter],
             extensions: selectedExtension ? [selectedExtension] : [],
             modified_after: computeModifiedAfter(dateFilter),
             modified_before: null,
@@ -133,6 +136,7 @@
         searchHits = [];
         documents = await invoke<DocumentRecord[]>("list_documents", {
           sourceId: selectedSourceId,
+          sourceKind: sourceKindFilter === "all" ? null : sourceKindFilter,
           folderId: selectedFolderId,
           extension: selectedExtension,
           searchText: null,
@@ -329,8 +333,9 @@
     fetchResults();
   }
 
-  function foldersForSource(sourceId: string): FolderRecord[] {
-    return folders.filter((f) => f.source_id === sourceId && f.parent_id === null);
+  function setSourceKind(kind: SourceKind | "all") {
+    sourceKindFilter = kind;
+    fetchResults();
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -338,6 +343,31 @@
       e.preventDefault();
       searchInputEl?.focus();
       searchInputEl?.select();
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (showBoxModal) {
+        showBoxModal = false;
+      } else if (query) {
+        clearSearch();
+      }
+      return;
+    }
+
+    if (showBoxModal) return;
+
+    const visibleDocs = isSearchMode ? searchHits.map((h) => h.document) : documents;
+    if (visibleDocs.length === 0) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const idx = selectedDoc ? visibleDocs.findIndex((d) => d.id === selectedDoc?.id) : -1;
+      selectedDoc = visibleDocs[Math.min(idx + 1, visibleDocs.length - 1)];
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const idx = selectedDoc ? visibleDocs.findIndex((d) => d.id === selectedDoc?.id) : 0;
+      selectedDoc = visibleDocs[Math.max(idx - 1, 0)];
     }
   }
 
@@ -405,6 +435,36 @@
         <option value="30d">Past 30 days</option>
         <option value="year">This year</option>
       </select>
+
+      <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs font-medium">
+        <button
+          type="button"
+          onclick={() => setSourceKind("all")}
+          class="rounded-md px-2 py-0.5 transition {sourceKindFilter === 'all'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-500 hover:text-slate-700'}"
+        >
+          All
+        </button>
+        <button
+          type="button"
+          onclick={() => setSourceKind("local_fs")}
+          class="rounded-md px-2 py-0.5 transition {sourceKindFilter === 'local_fs'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-500 hover:text-slate-700'}"
+        >
+          Local
+        </button>
+        <button
+          type="button"
+          onclick={() => setSourceKind("box")}
+          class="rounded-md px-2 py-0.5 transition {sourceKindFilter === 'box'
+            ? 'bg-white text-blue-700 shadow-xs'
+            : 'text-slate-500 hover:text-slate-700'}"
+        >
+          Box
+        </button>
+      </div>
 
       <button
         type="button"
@@ -524,24 +584,13 @@
                 </div>
               </div>
 
-              {#if foldersForSource(source.id).length > 0}
-                <ul class="mt-0.5 ml-4 space-y-0.5 border-l border-slate-200 pl-2">
-                  {#each foldersForSource(source.id) as folder}
-                    <li>
-                      <button
-                        type="button"
-                        onclick={() => selectFolder(source.id, folder.id)}
-                        class="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs transition {selectedFolderId === folder.id
-                          ? 'bg-blue-50 font-medium text-blue-700'
-                          : 'text-slate-600 hover:bg-slate-200/60'}"
-                      >
-                        <Folder class="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                        <span class="truncate" title={folder.path}>{folder.name}</span>
-                      </button>
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
+              <FolderTree
+                sourceId={source.id}
+                parentId={null}
+                allFolders={folders}
+                {selectedFolderId}
+                onSelect={selectFolder}
+              />
             </li>
           {/each}
         </ul>
