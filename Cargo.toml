@@ -40,3 +40,7 @@ unified-search-storage = { path = "crates/storage" }
 unified-search-connectors = { path = "crates/connectors" }
 unified-search-extractor = { path = "crates/extractor" }
 unified-search-index = { path = "crates/search" }
+
+[profile.dev]
+debug = 0
+
