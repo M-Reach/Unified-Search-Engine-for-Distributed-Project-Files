@@ -1,39 +1,227 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, onDestroy } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { open as openDialog } from "@tauri-apps/plugin-dialog";
+  import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     Search,
     Folder,
+    FolderPlus,
     Cloud,
     FileText,
-    SlidersHorizontal,
     RefreshCw,
     ExternalLink,
     Copy,
     FolderOpen,
+    Trash2,
+    Layers,
+    Check,
   } from "lucide-svelte";
-  import type { SourceInfo, SearchHit, SystemStatus } from "./lib/types";
+  import type {
+    SourceInfo,
+    FolderRecord,
+    DocumentRecord,
+    SystemStatus,
+    SyncResultDto,
+  } from "./lib/types";
+
+  const QUICK_EXTENSIONS = ["pdf", "docx", "xlsx", "txt", "md"];
 
   let query = $state("");
   let sources = $state<SourceInfo[]>([]);
-  let results = $state<SearchHit[]>([]);
-  let selectedHit = $state<SearchHit | null>(null);
+  let folders = $state<FolderRecord[]>([]);
+  let documents = $state<DocumentRecord[]>([]);
+  let selectedSourceId = $state<string | null>(null);
+  let selectedFolderId = $state<string | null>(null);
+  let selectedExtension = $state<string | null>(null);
+  let selectedDoc = $state<DocumentRecord | null>(null);
   let status = $state<SystemStatus | null>(null);
-  let activeFilters = $state<string[]>([]);
   let loading = $state(false);
+  let copied = $state(false);
   let errorMsg = $state<string | null>(null);
+  let unlistenSync: UnlistenFn | null = null;
 
-  async function refreshStatus() {
+  function formatBytes(bytes: number): string {
+    if (bytes === 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function formatDate(iso: string | null): string {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime())
+      ? iso
+      : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  }
+
+  async function refreshAll() {
+    errorMsg = null;
     try {
-      status = await invoke<SystemStatus>("get_system_status");
-      sources = await invoke<SourceInfo[]>("list_sources");
+      const [st, srcList, folderList] = await Promise.all([
+        invoke<SystemStatus>("get_system_status"),
+        invoke<SourceInfo[]>("list_sources"),
+        invoke<FolderRecord[]>("list_folders", { sourceId: null }),
+      ]);
+      status = st;
+      sources = srcList;
+      folders = folderList;
+      await fetchDocuments();
     } catch (err) {
       errorMsg = String(err);
     }
   }
 
-  onMount(() => {
-    refreshStatus();
+  async function fetchDocuments() {
+    try {
+      documents = await invoke<DocumentRecord[]>("list_documents", {
+        sourceId: selectedSourceId,
+        folderId: selectedFolderId,
+        extension: selectedExtension,
+        searchText: query.trim() || null,
+        limit: 250,
+      });
+      if (selectedDoc && !documents.some((d) => d.id === selectedDoc?.id)) {
+        selectedDoc = null;
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleAddLocalFolder() {
+    errorMsg = null;
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Select a project folder to index",
+      });
+      if (!picked || Array.isArray(picked)) return;
+
+      loading = true;
+      const created = await invoke<SourceInfo>("add_local_source", {
+        name: null,
+        rootPath: picked,
+      });
+      selectedSourceId = created.id;
+      selectedFolderId = null;
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function handleSyncSource(sourceId: string) {
+    loading = true;
+    errorMsg = null;
+    try {
+      await invoke<SyncResultDto>("sync_source", { sourceId });
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function handleSyncAll() {
+    loading = true;
+    errorMsg = null;
+    try {
+      for (const src of sources) {
+        if (src.kind === "local_fs") {
+          await invoke<SyncResultDto>("sync_source", { sourceId: src.id });
+        }
+      }
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function handleRemoveSource(sourceId: string) {
+    errorMsg = null;
+    try {
+      await invoke("remove_source", { sourceId });
+      if (selectedSourceId === sourceId) {
+        selectedSourceId = null;
+        selectedFolderId = null;
+      }
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleOpenDoc(doc: DocumentRecord) {
+    try {
+      await openPath(doc.path);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleRevealDoc(doc: DocumentRecord) {
+    try {
+      await revealItemInDir(doc.path);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleCopyPath(doc: DocumentRecord) {
+    try {
+      await navigator.clipboard.writeText(doc.path);
+      copied = true;
+      setTimeout(() => (copied = false), 1500);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  function selectAllSources() {
+    selectedSourceId = null;
+    selectedFolderId = null;
+    fetchDocuments();
+  }
+
+  function selectSource(sourceId: string) {
+    selectedSourceId = sourceId;
+    selectedFolderId = null;
+    fetchDocuments();
+  }
+
+  function selectFolder(sourceId: string, folderId: string) {
+    selectedSourceId = sourceId;
+    selectedFolderId = folderId;
+    fetchDocuments();
+  }
+
+  function toggleExtension(ext: string) {
+    selectedExtension = selectedExtension === ext ? null : ext;
+    fetchDocuments();
+  }
+
+  function foldersForSource(sourceId: string): FolderRecord[] {
+    return folders.filter((f) => f.source_id === sourceId && f.parent_id === null);
+  }
+
+  onMount(async () => {
+    await refreshAll();
+    unlistenSync = await listen<string>("sync-updated", () => {
+      refreshAll();
+    });
+  });
+
+  onDestroy(() => {
+    if (unlistenSync) unlistenSync();
   });
 </script>
 
@@ -45,29 +233,31 @@
       <input
         type="text"
         bind:value={query}
-        placeholder="Search documents across all sources..."
+        oninput={() => fetchDocuments()}
+        placeholder="Search documents by name or path across all sources..."
         class="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-sm outline-none transition focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100"
       />
     </div>
 
     <div class="flex items-center gap-1.5">
-      {#each activeFilters as filter}
-        <span class="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 border border-blue-200">
-          {filter}
-        </span>
+      {#each QUICK_EXTENSIONS as ext}
+        <button
+          type="button"
+          onclick={() => toggleExtension(ext)}
+          class="rounded-full px-2.5 py-1 text-xs font-medium uppercase border transition {selectedExtension === ext
+            ? 'bg-blue-600 text-white border-blue-600'
+            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}"
+        >
+          {ext}
+        </button>
       {/each}
+
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
-      >
-        <SlidersHorizontal class="h-3.5 w-3.5" />
-        Filter
-      </button>
-      <button
-        type="button"
-        onclick={refreshStatus}
-        class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
-        title="Refresh status"
+        onclick={handleSyncAll}
+        disabled={loading}
+        class="ml-2 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+        title="Re-scan all local sources"
       >
         <RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
         Sync
@@ -76,33 +266,103 @@
   </header>
 
   {#if errorMsg}
-    <div class="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-800">
-      Backend notice: {errorMsg}
+    <div class="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-800">
+      <span>{errorMsg}</span>
+      <button type="button" onclick={() => (errorMsg = null)} class="font-medium underline">Dismiss</button>
     </div>
   {/if}
 
   <!-- 3-Pane Main Workspace -->
-  <main class="grid flex-1 min-h-0 grid-cols-[240px_1fr_320px]">
-    <!-- Left Sidebar: Sources -->
+  <main class="grid flex-1 min-h-0 grid-cols-[260px_1fr_340px]">
+    <!-- Left Sidebar: Sources & Folders -->
     <aside class="flex flex-col border-r border-slate-200 bg-slate-50/70 p-3 overflow-y-auto">
       <div class="mb-2 flex items-center justify-between px-1">
         <span class="text-xs font-semibold uppercase tracking-wider text-slate-500">Sources</span>
+        <button
+          type="button"
+          onclick={handleAddLocalFolder}
+          disabled={loading}
+          class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+        >
+          <FolderPlus class="h-3.5 w-3.5" />
+          Add Folder
+        </button>
       </div>
+
+      <button
+        type="button"
+        onclick={selectAllSources}
+        class="mb-2 flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition {selectedSourceId === null
+          ? 'bg-blue-50 font-medium text-blue-700'
+          : 'text-slate-700 hover:bg-slate-200/60'}"
+      >
+        <Layers class="h-4 w-4 shrink-0" />
+        <span class="truncate">All Sources</span>
+      </button>
 
       {#if sources.length === 0}
         <div class="rounded-lg border border-dashed border-slate-300 bg-white p-3 text-xs text-slate-500">
-          No sources configured yet. Local Filesystem & Box connectors will appear here.
+          Click <strong>Add Folder</strong> to connect a local project directory and start live watching.
         </div>
       {:else}
-        <ul class="space-y-1">
+        <ul class="space-y-2">
           {#each sources as source}
-            <li class="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-slate-700 hover:bg-slate-200/60 cursor-pointer">
-              {#if source.kind === "local_fs"}
-                <Folder class="h-4 w-4 text-amber-500 shrink-0" />
-              {:else}
-                <Cloud class="h-4 w-4 text-blue-500 shrink-0" />
+            <li>
+              <div
+                class="group flex items-center justify-between rounded-md px-2 py-1.5 text-sm transition {selectedSourceId === source.id && selectedFolderId === null
+                  ? 'bg-blue-50 font-medium text-blue-700'
+                  : 'text-slate-700 hover:bg-slate-200/60'}"
+              >
+                <button
+                  type="button"
+                  onclick={() => selectSource(source.id)}
+                  class="flex min-w-0 flex-1 items-center gap-2 text-left"
+                >
+                  {#if source.kind === "local_fs"}
+                    <Folder class="h-4 w-4 text-amber-500 shrink-0" />
+                  {:else}
+                    <Cloud class="h-4 w-4 text-blue-500 shrink-0" />
+                  {/if}
+                  <span class="truncate" title={source.root_path}>{source.name}</span>
+                </button>
+                <div class="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                  <button
+                    type="button"
+                    onclick={() => handleSyncSource(source.id)}
+                    class="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                    title="Re-scan folder"
+                  >
+                    <RefreshCw class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => handleRemoveSource(source.id)}
+                    class="rounded p-1 text-slate-400 hover:bg-red-100 hover:text-red-600"
+                    title="Remove source"
+                  >
+                    <Trash2 class="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+
+              {#if foldersForSource(source.id).length > 0}
+                <ul class="mt-0.5 ml-4 space-y-0.5 border-l border-slate-200 pl-2">
+                  {#each foldersForSource(source.id) as folder}
+                    <li>
+                      <button
+                        type="button"
+                        onclick={() => selectFolder(source.id, folder.id)}
+                        class="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs transition {selectedFolderId === folder.id
+                          ? 'bg-blue-50 font-medium text-blue-700'
+                          : 'text-slate-600 hover:bg-slate-200/60'}"
+                      >
+                        <Folder class="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                        <span class="truncate" title={folder.path}>{folder.name}</span>
+                      </button>
+                    </li>
+                  {/each}
+                </ul>
               {/if}
-              <span class="truncate">{source.name}</span>
             </li>
           {/each}
         </ul>
@@ -112,33 +372,52 @@
     <!-- Center Pane: Results / Explorer -->
     <section class="flex flex-col border-r border-slate-200 bg-white overflow-y-auto">
       <div class="flex items-center justify-between border-b border-slate-100 px-4 py-2 text-xs text-slate-500">
-        <span class="font-medium text-slate-700">Results</span>
-        <span>{results.length} documents</span>
+        <span class="font-medium text-slate-700">
+          {query.trim() ? `Matches for "${query.trim()}"` : "Documents"}
+        </span>
+        <span>{documents.length} shown</span>
       </div>
 
-      {#if results.length === 0}
+      {#if documents.length === 0}
         <div class="flex flex-1 flex-col items-center justify-center p-8 text-center text-slate-400">
           <FileText class="mb-2 h-10 w-10 text-slate-300" />
-          <p class="text-sm font-medium text-slate-600">Unified Search Ready</p>
+          <p class="text-sm font-medium text-slate-600">
+            {sources.length === 0 ? "No Folders Connected" : "No Matching Documents"}
+          </p>
           <p class="mt-1 max-w-sm text-xs text-slate-500">
-            Architecture initialized. Next up: Local Filesystem Connector (Step 2) to index your folders.
+            {sources.length === 0
+              ? "Add a local folder from the sidebar to scan its files and watch for live changes."
+              : "Try clearing the search input or extension filter."}
           </p>
         </div>
       {:else}
         <ul class="divide-y divide-slate-100">
-          {#each results as hit}
+          {#each documents as doc}
             <li>
               <button
                 type="button"
-                onclick={() => (selectedHit = hit)}
-                class="flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 {selectedHit?.document.id === hit.document.id ? 'bg-blue-50/70' : ''}"
+                onclick={() => (selectedDoc = doc)}
+                class="flex w-full items-start justify-between gap-3 px-4 py-2.5 text-left transition hover:bg-slate-50 {selectedDoc?.id === doc.id ? 'bg-blue-50/70' : ''}"
               >
-                <div class="min-w-0">
-                  <p class="truncate text-sm font-medium text-slate-900">{hit.document.name}</p>
-                  <p class="truncate text-xs text-slate-500">{hit.document.path}</p>
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-2">
+                    <span class="truncate text-sm font-medium text-slate-900">{doc.name}</span>
+                    {#if doc.extension}
+                      <span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-600">
+                        {doc.extension}
+                      </span>
+                    {/if}
+                  </div>
+                  <p class="mt-0.5 truncate text-xs text-slate-500">
+                    Local &middot; {formatBytes(doc.size_bytes)} &middot; {formatDate(doc.modified_at)}
+                  </p>
                 </div>
-                <span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-600">
-                  {Math.round(hit.score * 100)}%
+                <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium {doc.index_status === 'indexed'
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : doc.index_status === 'failed'
+                    ? 'bg-red-50 text-red-700'
+                    : 'bg-slate-100 text-slate-500'}">
+                  {doc.index_status}
                 </span>
               </button>
             </li>
@@ -151,27 +430,61 @@
     <aside class="flex flex-col bg-slate-50/40 p-4 overflow-y-auto">
       <div class="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500">Preview</div>
 
-      {#if selectedHit}
+      {#if selectedDoc}
         <div class="flex flex-1 flex-col gap-3">
-          <div class="rounded-lg border border-slate-200 bg-white p-3">
-            <h2 class="text-sm font-semibold text-slate-900 break-words">{selectedHit.document.name}</h2>
-            <p class="mt-1 text-xs text-slate-500 break-all">{selectedHit.document.path}</p>
+          <div class="rounded-lg border border-slate-200 bg-white p-3.5">
+            <h2 class="text-sm font-semibold text-slate-900 break-words">{selectedDoc.name}</h2>
+            <p class="mt-1 text-xs text-slate-500 break-all">{selectedDoc.path}</p>
+
+            <dl class="mt-3 grid grid-cols-[90px_1fr] gap-y-1.5 text-xs border-t border-slate-100 pt-3">
+              <dt class="text-slate-400">Source</dt>
+              <dd class="text-slate-700 font-medium uppercase">{selectedDoc.source_kind}</dd>
+
+              <dt class="text-slate-400">Type</dt>
+              <dd class="text-slate-700">{selectedDoc.mime_type ?? selectedDoc.extension ?? "Unknown"}</dd>
+
+              <dt class="text-slate-400">Size</dt>
+              <dd class="text-slate-700">{formatBytes(selectedDoc.size_bytes)}</dd>
+
+              <dt class="text-slate-400">Modified</dt>
+              <dd class="text-slate-700">{formatDate(selectedDoc.modified_at)}</dd>
+
+              <dt class="text-slate-400">Index</dt>
+              <dd class="text-slate-700 capitalize">{selectedDoc.index_status}</dd>
+            </dl>
           </div>
-          <div class="flex items-center gap-2 text-xs">
-            <button type="button" class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50">
+
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              type="button"
+              onclick={() => selectedDoc && handleOpenDoc(selectedDoc)}
+              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
+            >
               <ExternalLink class="h-3.5 w-3.5" /> Open
             </button>
-            <button type="button" class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50">
-              <Copy class="h-3.5 w-3.5" /> Copy Path
+            <button
+              type="button"
+              onclick={() => selectedDoc && handleCopyPath(selectedDoc)}
+              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
+            >
+              {#if copied}
+                <Check class="h-3.5 w-3.5 text-emerald-600" /> Copied
+              {:else}
+                <Copy class="h-3.5 w-3.5" /> Copy Path
+              {/if}
             </button>
-            <button type="button" class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50">
-              <FolderOpen class="h-3.5 w-3.5" /> Reveal
+            <button
+              type="button"
+              onclick={() => selectedDoc && handleRevealDoc(selectedDoc)}
+              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
+            >
+              <FolderOpen class="h-3.5 w-3.5" /> Show in Explorer
             </button>
           </div>
         </div>
       {:else}
         <div class="flex flex-1 items-center justify-center text-center text-xs text-slate-400">
-          Select a document to preview its metadata and extracted content.
+          Select a document to preview its metadata and open or reveal it.
         </div>
       {/if}
     </aside>
@@ -183,11 +496,11 @@
       {#if status}
         Sources: <strong class="text-slate-700">{status.sources_count}</strong>
         &middot; Documents: <strong class="text-slate-700">{status.documents_count}</strong>
-        &middot; Indexed: <strong class="text-slate-700">{status.indexed_count}</strong>
+        &middot; Full-text indexed: <strong class="text-slate-700">{status.indexed_count}</strong>
       {:else}
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="text-slate-400">Tauri 2.0 &middot; Svelte 5 &middot; SQLite &middot; Tantivy</div>
+    <div class="text-slate-400">Local Filesystem Connector active &middot; Live watching enabled</div>
   </footer>
 </div>

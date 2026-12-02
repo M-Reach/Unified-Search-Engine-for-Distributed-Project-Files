@@ -9,23 +9,40 @@ export interface SourceInfo {
   last_synced_at: string | null;
 }
 
+export interface FolderRecord {
+  id: string;
+  source_id: string;
+  parent_id: string | null;
+  external_id: string | null;
+  name: string;
+  path: string;
+}
+
 export interface DocumentRecord {
   id: string;
   source_id: string;
   source_kind: SourceKind;
+  folder_id: string | null;
+  external_id: string | null;
   name: string;
   path: string;
   extension: string | null;
   mime_type: string | null;
   size_bytes: number;
+  created_at: string | null;
   modified_at: string | null;
+  content_hash: string | null;
   index_status: "pending" | "indexed" | "failed" | "skipped";
+  error_message: string | null;
 }
 
-export interface SearchHit {
-  document: DocumentRecord;
-  score: number;
-  snippet: string | null;
+export interface SyncResultDto {
+  source_id: string;
+  folders_synced: number;
+  documents_added: number;
+  documents_updated: number;
+  documents_unchanged: number;
+  documents_removed: number;
 }
 
 export interface SystemStatus {

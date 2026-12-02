@@ -18,6 +18,9 @@ authors = ["Software Lab 2026"]
 anyhow = "1.0"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+mime_guess = "2.0"
+notify = "8.0"
+notify-debouncer-mini = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono"] }
@@ -26,6 +29,7 @@ tokio = { version = "1.44", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
+walkdir = "2.5"
 
 unified-search-core = { path = "crates/core" }
 unified-search-storage = { path = "crates/storage" }

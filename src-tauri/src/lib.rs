@@ -1,13 +1,68 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use tauri::{Manager, State};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use unified_search_core::{SourceInfo, SystemStatus};
+use unified_search_connectors::{Connector, LocalFsConnector};
+use unified_search_core::{DocumentRecord, FolderRecord, SourceInfo, SourceKind, SystemStatus};
 use unified_search_storage::MetadataStore;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncResultDto {
+    pub source_id: String,
+    pub folders_synced: usize,
+    pub documents_added: usize,
+    pub documents_updated: usize,
+    pub documents_unchanged: usize,
+    pub documents_removed: usize,
+}
 
 pub struct AppState {
     pub store: MetadataStore,
+    pub local_connector: LocalFsConnector,
+    pub watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     pub app_data_dir: PathBuf,
+}
+
+async fn start_source_watcher(
+    app: AppHandle,
+    store: MetadataStore,
+    connector: LocalFsConnector,
+    watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    source: SourceInfo,
+) {
+    if source.kind != SourceKind::LocalFs || !source.enabled {
+        return;
+    }
+
+    let (tx, mut rx) = mpsc::channel(128);
+    if let Err(err) = connector.start_watch(&source, tx).await {
+        warn!("could not start watcher for {}: {}", source.root_path, err);
+        return;
+    }
+
+    let source_id = source.id.clone();
+    let source_kind = source.kind;
+    let handle = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if let Err(err) = store.apply_change_event(source_kind, &event).await {
+                warn!("failed to apply change event for {}: {}", event.path, err);
+                continue;
+            }
+            let _ = app.emit("sync-updated", &source_id);
+        }
+    });
+
+    let mut guard = watchers.lock().await;
+    if let Some(old) = guard.insert(source.id.clone(), handle) {
+        old.abort();
+    }
 }
 
 #[tauri::command]
@@ -31,6 +86,172 @@ async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceInfo>, Str
     state.store.list_sources().await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn add_local_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: Option<String>,
+    root_path: String,
+) -> Result<SourceInfo, String> {
+    let path = Path::new(&root_path);
+    if !path.is_dir() {
+        return Err(format!("Selected path is not a directory: {root_path}"));
+    }
+
+    let normalized_root = root_path.replace('\\', "/");
+    let display_name = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| {
+            path.file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| normalized_root.clone())
+        });
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: display_name,
+        kind: SourceKind::LocalFs,
+        root_path: normalized_root,
+        enabled: true,
+        last_synced_at: None,
+    };
+
+    state
+        .store
+        .upsert_source(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = state
+        .local_connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, source.kind, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    info!(
+        "Added local source '{}' ({}): {} folders, {} docs",
+        source.name, source.root_path, summary.folders_synced, summary.documents_added
+    );
+
+    start_source_watcher(
+        app.clone(),
+        state.store.clone(),
+        state.local_connector.clone(),
+        state.watchers.clone(),
+        source.clone(),
+    )
+    .await;
+
+    let _ = app.emit("sync-updated", &source.id);
+
+    state
+        .store
+        .get_source(&source.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "source disappeared after insert".to_string())
+}
+
+#[tauri::command]
+async fn remove_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<(), String> {
+    if let Some(handle) = state.watchers.lock().await.remove(&source_id) {
+        handle.abort();
+    }
+    state
+        .store
+        .delete_source(&source_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("sync-updated", &source_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<SyncResultDto, String> {
+    let source = state
+        .store
+        .get_source(&source_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Source not found: {source_id}"))?;
+
+    if source.kind != SourceKind::LocalFs {
+        return Err(format!("Connector for {:?} is not implemented yet", source.kind));
+    }
+
+    let items = state
+        .local_connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, source.kind, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let _ = app.emit("sync-updated", &source.id);
+
+    Ok(SyncResultDto {
+        source_id: source.id,
+        folders_synced: summary.folders_synced,
+        documents_added: summary.documents_added,
+        documents_updated: summary.documents_updated,
+        documents_unchanged: summary.documents_unchanged,
+        documents_removed: summary.documents_removed,
+    })
+}
+
+#[tauri::command]
+async fn list_folders(
+    state: State<'_, AppState>,
+    source_id: Option<String>,
+) -> Result<Vec<FolderRecord>, String> {
+    state
+        .store
+        .list_folders(source_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_documents(
+    state: State<'_, AppState>,
+    source_id: Option<String>,
+    folder_id: Option<String>,
+    extension: Option<String>,
+    search_text: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<DocumentRecord>, String> {
+    state
+        .store
+        .list_documents(
+            source_id.as_deref(),
+            folder_id.as_deref(),
+            extension.as_deref(),
+            search_text.as_deref(),
+            limit.unwrap_or(200),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -49,14 +270,46 @@ pub fn run() {
 
             let store = tauri::async_runtime::block_on(MetadataStore::connect_file(&db_path))
                 .expect("failed to initialize SQLite metadata store");
+            let local_connector = LocalFsConnector::new();
+            let watchers = Arc::new(Mutex::new(HashMap::new()));
+
+            // Start live file watchers for all existing enabled local sources
+            let existing_sources = tauri::async_runtime::block_on(store.list_sources())
+                .unwrap_or_default();
+            let app_handle = app.handle().clone();
+            let store_clone = store.clone();
+            let connector_clone = local_connector.clone();
+            let watchers_clone = watchers.clone();
+            tauri::async_runtime::spawn(async move {
+                for src in existing_sources {
+                    start_source_watcher(
+                        app_handle.clone(),
+                        store_clone.clone(),
+                        connector_clone.clone(),
+                        watchers_clone.clone(),
+                        src,
+                    )
+                    .await;
+                }
+            });
 
             app.manage(AppState {
                 store,
+                local_connector,
+                watchers,
                 app_data_dir,
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_system_status, list_sources])
+        .invoke_handler(tauri::generate_handler![
+            get_system_status,
+            list_sources,
+            add_local_source,
+            remove_source,
+            sync_source,
+            list_folders,
+            list_documents,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
