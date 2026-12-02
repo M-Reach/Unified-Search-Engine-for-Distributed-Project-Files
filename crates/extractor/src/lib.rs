@@ -1,14 +1,167 @@
-//! Document text extraction pipeline (Step 3: Extractous integration).
+//! Document text extraction pipeline powered by Extractous.
 
+use std::collections::HashMap;
 use std::path::Path;
-use unified_search_core::Result;
+
+use extractous::Extractor;
+use tracing::debug;
+use unified_search_core::{CoreError, Result};
+
+/// Maximum characters extracted per document (500 KB of UTF-8 text).
+pub const DEFAULT_MAX_CHARS: i32 = 500_000;
+
+/// Extensions we attempt to extract text from. Binary media/archives are skipped.
+const EXTRACTABLE_EXTENSIONS: &[&str] = &[
+    // Office & PDF (Extractous / Tika core)
+    "pdf", "doc", "docx", "xls", "xlsx", "xlsm", "ppt", "pptx", "odt", "ods", "odp", "rtf",
+    // Plain text, structured data, and AEC-O / engineering text formats
+    "txt", "md", "markdown", "csv", "tsv", "json", "xml", "ids", "ifc", "bcf", "html", "htm",
+    "yaml", "yml", "toml", "ini", "log", "eml",
+    // Common source / script formats
+    "py", "rs", "ts", "js", "svelte", "sql", "sh", "ps1", "c", "cpp", "h", "cs", "java",
+];
 
 #[derive(Debug, Clone)]
 pub struct ExtractedDocument {
     pub text: String,
+    pub metadata: HashMap<String, Vec<String>>,
     pub detected_mime: Option<String>,
 }
 
 pub trait TextExtractor: Send + Sync {
+    fn is_supported(&self, path: &Path) -> bool;
     fn extract_file(&self, path: &Path) -> Result<ExtractedDocument>;
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractousExtractor {
+    max_chars: i32,
+}
+
+impl Default for ExtractousExtractor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExtractousExtractor {
+    pub fn new() -> Self {
+        Self {
+            max_chars: DEFAULT_MAX_CHARS,
+        }
+    }
+
+    pub fn with_max_chars(mut self, max_chars: i32) -> Self {
+        self.max_chars = max_chars;
+        self
+    }
+
+    pub fn is_supported_extension(ext: Option<&str>) -> bool {
+        let Some(ext) = ext else {
+            return false;
+        };
+        let lower = ext.trim().trim_start_matches('.').to_lowercase();
+        EXTRACTABLE_EXTENSIONS.iter().any(|e| *e == lower)
+    }
+}
+
+impl TextExtractor for ExtractousExtractor {
+    fn is_supported(&self, path: &Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str());
+        Self::is_supported_extension(ext)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<ExtractedDocument> {
+        if !path.exists() {
+            return Err(CoreError::NotFound(format!(
+                "cannot extract missing file: {}",
+                path.display()
+            )));
+        }
+
+        let path_str = path.to_string_lossy().to_string();
+        let extractor = Extractor::new().set_extract_string_max_length(self.max_chars);
+
+        debug!("extracting text from {}", path_str);
+
+        let (raw_text, metadata) = extractor
+            .extract_file_to_string(&path_str)
+            .map_err(|e| CoreError::Extraction(format!("extractous failed on {path_str}: {e}")))?;
+
+        let detected_mime = metadata
+            .get("Content-Type")
+            .and_then(|vals| vals.first())
+            .cloned();
+
+        let text = normalize_whitespace(&raw_text);
+
+        Ok(ExtractedDocument {
+            text,
+            metadata,
+            detected_mime,
+        })
+    }
+}
+
+/// Collapse excessive blank lines while preserving readable paragraphs for previews and indexing.
+fn normalize_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut empty_run = 0usize;
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            empty_run += 1;
+            if empty_run <= 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            empty_run = 0;
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Build a concise text preview (up to `max_chars` characters) suitable for SQLite storage & UI preview.
+pub fn make_preview(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    format!("{truncated}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn filters_supported_extensions() {
+        assert!(ExtractousExtractor::is_supported_extension(Some("pdf")));
+        assert!(ExtractousExtractor::is_supported_extension(Some("DOCX")));
+        assert!(ExtractousExtractor::is_supported_extension(Some("xlsx")));
+        assert!(!ExtractousExtractor::is_supported_extension(Some("png")));
+        assert!(!ExtractousExtractor::is_supported_extension(Some("webm")));
+        assert!(!ExtractousExtractor::is_supported_extension(None));
+    }
+
+    #[test]
+    fn extracts_text_from_workspace_pdf() {
+        let pdf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("2_SL2026_Description_Unified-Search-Engine.pdf");
+
+        assert!(pdf_path.exists(), "expected workspace PDF at {:?}", pdf_path);
+
+        let extractor = ExtractousExtractor::new();
+        let extracted = extractor.extract_file(&pdf_path).unwrap();
+        assert!(
+            extracted.text.contains("Unified Search Engine"),
+            "extracted PDF text did not contain expected title: {:?}",
+            &extracted.text[..extracted.text.len().min(300)]
+        );
+    }
 }

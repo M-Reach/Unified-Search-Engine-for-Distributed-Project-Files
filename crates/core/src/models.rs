@@ -94,6 +94,7 @@ pub struct DocumentRecord {
     pub created_at: Option<DateTime<Utc>>,
     pub modified_at: Option<DateTime<Utc>>,
     pub content_hash: Option<String>,
+    pub text_preview: Option<String>,
     pub index_status: IndexStatus,
     pub error_message: Option<String>,
 }

@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at TEXT,
     modified_at TEXT,
     content_hash TEXT,
+    text_preview TEXT,
     index_status TEXT NOT NULL DEFAULT 'pending',
     error_message TEXT,
     UNIQUE(source_id, path)
@@ -122,6 +123,10 @@ impl MetadataStore {
             .execute(&self.pool)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        // Safe migration for existing databases created in Step 1/2
+        let _ = sqlx::query("ALTER TABLE documents ADD COLUMN text_preview TEXT")
+            .execute(&self.pool)
+            .await;
         Ok(())
     }
 
@@ -590,12 +595,12 @@ impl MetadataStore {
             SELECT
                 id, source_id, source_kind, folder_id, external_id,
                 name, path, extension, mime_type, size_bytes,
-                created_at, modified_at, content_hash, index_status, error_message
+                created_at, modified_at, content_hash, text_preview, index_status, error_message
             FROM documents
             WHERE (?1 IS NULL OR source_id = ?1)
               AND (?2 IS NULL OR folder_id = ?2)
               AND (?3 IS NULL OR LOWER(extension) = ?3)
-              AND (?4 IS NULL OR LOWER(name) LIKE ?4 OR LOWER(path) LIKE ?4)
+              AND (?4 IS NULL OR LOWER(name) LIKE ?4 OR LOWER(path) LIKE ?4 OR LOWER(COALESCE(text_preview, '')) LIKE ?4)
             ORDER BY modified_at DESC, name ASC
             LIMIT ?5
             "#,
@@ -610,6 +615,77 @@ impl MetadataStore {
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         Ok(rows.iter().map(parse_document_row).collect())
+    }
+
+    pub async fn list_pending_documents(&self, limit: i64) -> Result<Vec<DocumentRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, source_id, source_kind, folder_id, external_id,
+                name, path, extension, mime_type, size_bytes,
+                created_at, modified_at, content_hash, text_preview, index_status, error_message
+            FROM documents
+            WHERE index_status = 'pending'
+            ORDER BY modified_at DESC, name ASC
+            LIMIT ?1
+            "#,
+        )
+        .bind(limit.max(1))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(rows.iter().map(parse_document_row).collect())
+    }
+
+    pub async fn mark_document_extracted(
+        &self,
+        doc_id: &str,
+        text_preview: &str,
+        detected_mime: Option<&str>,
+        status: IndexStatus,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE documents
+            SET text_preview = ?1,
+                mime_type = COALESCE(mime_type, ?2),
+                index_status = ?3,
+                error_message = NULL
+            WHERE id = ?4
+            "#,
+        )
+        .bind(text_preview)
+        .bind(detected_mime)
+        .bind(status.as_str())
+        .bind(doc_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn mark_document_skipped(&self, doc_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE documents SET index_status = 'skipped', error_message = NULL WHERE id = ?1",
+        )
+        .bind(doc_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn mark_document_failed(&self, doc_id: &str, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE documents SET index_status = 'failed', error_message = ?1 WHERE id = ?2",
+        )
+        .bind(error)
+        .bind(doc_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub async fn counts(&self) -> Result<(i64, i64, i64)> {
@@ -669,6 +745,7 @@ fn parse_document_row(row: &sqlx::sqlite::SqliteRow) -> DocumentRecord {
         created_at: parse_dt(row.get("created_at")),
         modified_at: parse_dt(row.get("modified_at")),
         content_hash: row.get("content_hash"),
+        text_preview: row.get("text_preview"),
         index_status: IndexStatus::from_str_lossy(&status_str),
         error_message: row.get("error_message"),
     }

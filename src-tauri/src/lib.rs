@@ -4,14 +4,19 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use unified_search_connectors::{Connector, LocalFsConnector};
-use unified_search_core::{DocumentRecord, FolderRecord, SourceInfo, SourceKind, SystemStatus};
+use unified_search_core::{
+    DocumentRecord, FolderRecord, IndexStatus, SourceInfo, SourceKind, SystemStatus,
+};
+use unified_search_extractor::{make_preview, ExtractousExtractor, TextExtractor};
 use unified_search_storage::MetadataStore;
 use uuid::Uuid;
+
+const PREVIEW_MAX_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncResultDto {
@@ -26,14 +31,99 @@ pub struct SyncResultDto {
 pub struct AppState {
     pub store: MetadataStore,
     pub local_connector: LocalFsConnector,
+    pub extractor: Arc<ExtractousExtractor>,
+    pub extract_signal: Arc<Notify>,
     pub watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     pub app_data_dir: PathBuf,
+}
+
+fn spawn_extraction_worker(
+    app: AppHandle,
+    store: MetadataStore,
+    extractor: Arc<ExtractousExtractor>,
+    signal: Arc<Notify>,
+) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let pending = match store.list_pending_documents(25).await {
+                Ok(docs) => docs,
+                Err(err) => {
+                    warn!("failed to query pending documents: {}", err);
+                    signal.notified().await;
+                    continue;
+                }
+            };
+
+            if pending.is_empty() {
+                signal.notified().await;
+                continue;
+            }
+
+            let mut processed = 0usize;
+            for doc in pending {
+                if doc.source_kind != SourceKind::LocalFs {
+                    continue;
+                }
+
+                let path = PathBuf::from(&doc.path);
+                if !extractor.is_supported(&path) {
+                    if let Err(err) = store.mark_document_skipped(&doc.id).await {
+                        warn!("failed to mark document skipped {}: {}", doc.path, err);
+                    }
+                    processed += 1;
+                    continue;
+                }
+
+                let ext_clone = extractor.clone();
+                let path_clone = path.clone();
+                let extraction =
+                    tokio::task::spawn_blocking(move || ext_clone.extract_file(&path_clone)).await;
+
+                match extraction {
+                    Ok(Ok(extracted)) => {
+                        let preview = make_preview(&extracted.text, PREVIEW_MAX_CHARS);
+                        if let Err(err) = store
+                            .mark_document_extracted(
+                                &doc.id,
+                                &preview,
+                                extracted.detected_mime.as_deref(),
+                                IndexStatus::Indexed,
+                            )
+                            .await
+                        {
+                            warn!("failed to save extracted preview for {}: {}", doc.path, err);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!("extraction failed for {}: {}", doc.path, err);
+                        let _ = store.mark_document_failed(&doc.id, &err.to_string()).await;
+                    }
+                    Err(join_err) => {
+                        warn!("extraction task panicked for {}: {}", doc.path, join_err);
+                        let _ = store
+                            .mark_document_failed(&doc.id, &format!("worker panic: {join_err}"))
+                            .await;
+                    }
+                }
+
+                processed += 1;
+                if processed % 5 == 0 {
+                    let _ = app.emit("sync-updated", "extractor");
+                }
+            }
+
+            if processed > 0 {
+                let _ = app.emit("sync-updated", "extractor");
+            }
+        }
+    });
 }
 
 async fn start_source_watcher(
     app: AppHandle,
     store: MetadataStore,
     connector: LocalFsConnector,
+    extract_signal: Arc<Notify>,
     watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     source: SourceInfo,
 ) {
@@ -55,6 +145,7 @@ async fn start_source_watcher(
                 warn!("failed to apply change event for {}: {}", event.path, err);
                 continue;
             }
+            extract_signal.notify_one();
             let _ = app.emit("sync-updated", &source_id);
         }
     });
@@ -144,11 +235,13 @@ async fn add_local_source(
         app.clone(),
         state.store.clone(),
         state.local_connector.clone(),
+        state.extract_signal.clone(),
         state.watchers.clone(),
         source.clone(),
     )
     .await;
 
+    state.extract_signal.notify_one();
     let _ = app.emit("sync-updated", &source.id);
 
     state
@@ -206,6 +299,7 @@ async fn sync_source(
         .await
         .map_err(|e| e.to_string())?;
 
+    state.extract_signal.notify_one();
     let _ = app.emit("sync-updated", &source.id);
 
     Ok(SyncResultDto {
@@ -216,6 +310,12 @@ async fn sync_source(
         documents_unchanged: summary.documents_unchanged,
         documents_removed: summary.documents_removed,
     })
+}
+
+#[tauri::command]
+async fn trigger_extraction(state: State<'_, AppState>) -> Result<(), String> {
+    state.extract_signal.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -271,7 +371,18 @@ pub fn run() {
             let store = tauri::async_runtime::block_on(MetadataStore::connect_file(&db_path))
                 .expect("failed to initialize SQLite metadata store");
             let local_connector = LocalFsConnector::new();
+            let extractor = Arc::new(ExtractousExtractor::new());
+            let extract_signal = Arc::new(Notify::new());
             let watchers = Arc::new(Mutex::new(HashMap::new()));
+
+            // Start background text extraction worker
+            spawn_extraction_worker(
+                app.handle().clone(),
+                store.clone(),
+                extractor.clone(),
+                extract_signal.clone(),
+            );
+            extract_signal.notify_one();
 
             // Start live file watchers for all existing enabled local sources
             let existing_sources = tauri::async_runtime::block_on(store.list_sources())
@@ -279,6 +390,7 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let store_clone = store.clone();
             let connector_clone = local_connector.clone();
+            let signal_clone = extract_signal.clone();
             let watchers_clone = watchers.clone();
             tauri::async_runtime::spawn(async move {
                 for src in existing_sources {
@@ -286,6 +398,7 @@ pub fn run() {
                         app_handle.clone(),
                         store_clone.clone(),
                         connector_clone.clone(),
+                        signal_clone.clone(),
                         watchers_clone.clone(),
                         src,
                     )
@@ -296,6 +409,8 @@ pub fn run() {
             app.manage(AppState {
                 store,
                 local_connector,
+                extractor,
+                extract_signal,
                 watchers,
                 app_data_dir,
             });
@@ -307,6 +422,7 @@ pub fn run() {
             add_local_source,
             remove_source,
             sync_source,
+            trigger_extraction,
             list_folders,
             list_documents,
         ])

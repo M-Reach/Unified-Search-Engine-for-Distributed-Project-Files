@@ -83,8 +83,9 @@
         searchText: query.trim() || null,
         limit: 250,
       });
-      if (selectedDoc && !documents.some((d) => d.id === selectedDoc?.id)) {
-        selectedDoc = null;
+      if (selectedDoc) {
+        const updated = documents.find((d) => d.id === selectedDoc?.id) ?? null;
+        selectedDoc = updated;
       }
     } catch (err) {
       errorMsg = String(err);
@@ -480,6 +481,33 @@
             >
               <FolderOpen class="h-3.5 w-3.5" /> Show in Explorer
             </button>
+          </div>
+
+          <div class="flex flex-1 min-h-0 flex-col rounded-lg border border-slate-200 bg-white p-3.5">
+            <div class="mb-2 flex items-center justify-between">
+              <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Extracted Text
+              </span>
+              {#if selectedDoc.text_preview}
+                <span class="text-[10px] text-slate-400">
+                  {selectedDoc.text_preview.length.toLocaleString()} chars
+                </span>
+              {/if}
+            </div>
+
+            {#if selectedDoc.text_preview}
+              <pre class="flex-1 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-slate-700">{selectedDoc.text_preview}</pre>
+            {:else if selectedDoc.index_status === "pending"}
+              <p class="text-xs text-slate-400">Extracting text in the background...</p>
+            {:else if selectedDoc.index_status === "skipped"}
+              <p class="text-xs text-slate-400">Binary or media file — text extraction skipped.</p>
+            {:else if selectedDoc.index_status === "failed"}
+              <p class="text-xs text-red-600">
+                Extraction failed: {selectedDoc.error_message ?? "Unknown error"}
+              </p>
+            {:else}
+              <p class="text-xs text-slate-400">No text content extracted from this file.</p>
+            {/if}
           </div>
         </div>
       {:else}

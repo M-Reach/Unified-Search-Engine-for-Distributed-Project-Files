@@ -32,6 +32,7 @@ export interface DocumentRecord {
   created_at: string | null;
   modified_at: string | null;
   content_hash: string | null;
+  text_preview: string | null;
   index_status: "pending" | "indexed" | "failed" | "skipped";
   error_message: string | null;
 }

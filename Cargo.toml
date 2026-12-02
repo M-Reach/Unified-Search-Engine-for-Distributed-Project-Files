@@ -18,6 +18,7 @@ authors = ["Software Lab 2026"]
 anyhow = "1.0"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+extractous = "0.3.0"
 mime_guess = "2.0"
 notify = "8.0"
 notify-debouncer-mini = "0.6"
