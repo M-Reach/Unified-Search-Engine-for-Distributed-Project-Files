@@ -1,0 +1,10 @@
+[package]
+name = "unified-search-extractor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unified-search-core.workspace = true

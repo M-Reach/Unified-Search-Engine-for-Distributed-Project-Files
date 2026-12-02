@@ -1,0 +1,10 @@
+[package]
+name = "unified-search-connectors"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unified-search-core.workspace = true

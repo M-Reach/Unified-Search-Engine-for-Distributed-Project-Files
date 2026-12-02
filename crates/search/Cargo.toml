@@ -1,0 +1,9 @@
+[package]
+name = "unified-search-index"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+unified-search-core.workspace = true

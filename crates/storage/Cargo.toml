@@ -1,0 +1,12 @@
+[package]
+name = "unified-search-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unified-search-core.workspace = true
