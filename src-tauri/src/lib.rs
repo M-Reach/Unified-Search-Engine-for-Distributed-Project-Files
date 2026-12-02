@@ -1,14 +1,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use unified_search_connectors::{Connector, LocalFsConnector};
+use unified_search_connectors::{
+    await_oauth_callback, build_authorize_url, exchange_code_for_tokens, refresh_access_token,
+    BoxConnector, BoxCredentials, BoxOAuthConfig, Connector, LocalFsConnector,
+    BOX_OAUTH_CALLBACK_PORT,
+};
 use unified_search_core::{
     DocumentRecord, FolderRecord, IndexStatus, SearchHit, SearchQuery, SourceInfo, SourceKind,
     SystemStatus,
@@ -40,12 +46,47 @@ pub struct AppState {
     pub app_data_dir: PathBuf,
 }
 
+async fn load_box_connector(
+    store: &MetadataStore,
+    app_data_dir: &Path,
+    source_id: &str,
+) -> Result<BoxConnector, String> {
+    let raw = store
+        .get_credentials(source_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No Box credentials stored for source {source_id}"))?;
+
+    let mut creds: BoxCredentials =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt Box credentials: {e}"))?;
+
+    if creds.needs_refresh() {
+        match refresh_access_token(&creds).await {
+            Ok(refreshed) => {
+                if let Ok(json) = serde_json::to_string(&refreshed) {
+                    let _ = store.save_credentials(source_id, &json).await;
+                }
+                creds = refreshed;
+            }
+            Err(err) => {
+                warn!("Box token refresh failed for {}: {}", source_id, err);
+            }
+        }
+    }
+
+    Ok(BoxConnector::new(
+        creds.access_token,
+        app_data_dir.join("box_cache"),
+    ))
+}
+
 fn spawn_extraction_worker(
     app: AppHandle,
     store: MetadataStore,
     extractor: Arc<ExtractousExtractor>,
     search_engine: Arc<TantivySearchEngine>,
     signal: Arc<Notify>,
+    app_data_dir: PathBuf,
 ) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -67,12 +108,8 @@ fn spawn_extraction_worker(
             let mut indexed_in_batch = 0usize;
 
             for doc in pending {
-                if doc.source_kind != SourceKind::LocalFs {
-                    continue;
-                }
-
-                let path = PathBuf::from(&doc.path);
-                if !extractor.is_supported(&path) {
+                let name_path = PathBuf::from(&doc.name);
+                if !extractor.is_supported(&name_path) {
                     // Still index filename & path metadata so binary files remain searchable by name
                     if let Err(err) = search_engine.index_document(&doc, "") {
                         warn!("failed to index metadata for {}: {}", doc.path, err);
@@ -86,10 +123,56 @@ fn spawn_extraction_worker(
                     continue;
                 }
 
+                // Resolve a local file path (direct for LocalFs, temp download for Box)
+                let (local_path, cleanup_temp) = match doc.source_kind {
+                    SourceKind::LocalFs => (PathBuf::from(&doc.path), false),
+                    SourceKind::Box => {
+                        let Some(ext_id) = doc.external_id.as_deref() else {
+                            let _ = store
+                                .mark_document_failed(&doc.id, "missing Box file ID")
+                                .await;
+                            processed += 1;
+                            continue;
+                        };
+                        match load_box_connector(&store, &app_data_dir, &doc.source_id).await {
+                            Ok(connector) => {
+                                match connector.download_file_with_name(ext_id, &doc.name).await {
+                                    Ok(p) => (p, true),
+                                    Err(err) => {
+                                        warn!("Box download failed for {}: {}", doc.name, err);
+                                        let _ = search_engine.index_document(&doc, "");
+                                        indexed_in_batch += 1;
+                                        let _ = store
+                                            .mark_document_failed(&doc.id, &err.to_string())
+                                            .await;
+                                        processed += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!("Box connector load failed: {}", err);
+                                let _ = store.mark_document_failed(&doc.id, &err).await;
+                                processed += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = store.mark_document_skipped(&doc.id).await;
+                        processed += 1;
+                        continue;
+                    }
+                };
+
                 let ext_clone = extractor.clone();
-                let path_clone = path.clone();
+                let path_clone = local_path.clone();
                 let extraction =
                     tokio::task::spawn_blocking(move || ext_clone.extract_file(&path_clone)).await;
+
+                if cleanup_temp {
+                    let _ = tokio::fs::remove_file(&local_path).await;
+                }
 
                 match extraction {
                     Ok(Ok(extracted)) => {
@@ -117,7 +200,6 @@ fn spawn_extraction_worker(
                     }
                     Ok(Err(err)) => {
                         warn!("extraction failed for {}: {}", doc.path, err);
-                        // Still index filename/path so failed PDFs can be found by name
                         let _ = search_engine.index_document(&doc, "");
                         indexed_in_batch += 1;
                         let _ = store.mark_document_failed(&doc.id, &err.to_string()).await;
@@ -150,6 +232,50 @@ fn spawn_extraction_worker(
 
             if processed > 0 {
                 let _ = app.emit("sync-updated", "extractor");
+            }
+        }
+    });
+}
+
+/// Periodically poll Box Events API for incremental cloud changes across connected Box sources.
+fn spawn_box_delta_poller(
+    app: AppHandle,
+    store: MetadataStore,
+    extract_signal: Arc<Notify>,
+    app_data_dir: PathBuf,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let Ok(sources) = store.list_sources().await else {
+                continue;
+            };
+            for src in sources
+                .into_iter()
+                .filter(|s| s.kind == SourceKind::Box && s.enabled)
+            {
+                let Ok(connector) = load_box_connector(&store, &app_data_dir, &src.id).await else {
+                    continue;
+                };
+                let cursor = store.get_sync_cursor(&src.id).await.ok().flatten();
+                match connector.poll_changes(&src, cursor.as_deref()).await {
+                    Ok((events, next_cursor)) => {
+                        if let Some(c) = next_cursor.as_deref() {
+                            let _ = store.set_sync_cursor(&src.id, Some(c)).await;
+                        }
+                        if !events.is_empty() {
+                            for evt in &events {
+                                let _ = store.apply_change_event(SourceKind::Box, evt).await;
+                            }
+                            extract_signal.notify_one();
+                            let _ = app.emit("sync-updated", &src.id);
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Box delta poll failed for {}: {}", src.name, err);
+                    }
+                }
             }
         }
     });
@@ -190,6 +316,81 @@ async fn start_source_watcher(
     if let Some(old) = guard.insert(source.id.clone(), handle) {
         old.abort();
     }
+}
+
+async fn finalize_box_source(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    creds: BoxCredentials,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let connector = BoxConnector::new(
+        creds.access_token.clone(),
+        state.app_data_dir.join("box_cache"),
+    );
+
+    let account_name = connector
+        .verify_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let display_name = source_name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("Box ({account_name})"));
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: display_name,
+        kind: SourceKind::Box,
+        root_path: "0".to_string(),
+        enabled: true,
+        last_synced_at: None,
+    };
+
+    state
+        .store
+        .upsert_source(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_credentials(&source.id, &creds_json)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, SourceKind::Box, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Initialize Events API stream_position cursor for incremental change detection
+    if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
+        let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
+    }
+
+    info!(
+        "Connected Box source '{}': {} folders, {} docs",
+        source.name, summary.folders_synced, summary.documents_added
+    );
+
+    state.extract_signal.notify_one();
+    let _ = app.emit("sync-updated", &source.id);
+
+    state
+        .store
+        .get_source(&source.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Box source disappeared after insert".to_string())
 }
 
 #[tauri::command]
@@ -289,6 +490,52 @@ async fn add_local_source(
 }
 
 #[tauri::command]
+async fn connect_box_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: String,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let config = BoxOAuthConfig::new(client_id.trim(), client_secret.trim());
+    let csrf_state = Uuid::new_v4().to_string();
+    let auth_url = build_authorize_url(&config, &csrf_state).map_err(|e| e.to_string())?;
+
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser for Box OAuth: {e}"))?;
+
+    let code = await_oauth_callback(
+        BOX_OAUTH_CALLBACK_PORT,
+        &csrf_state,
+        Duration::from_secs(180),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let creds = exchange_code_for_tokens(&config, &code)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    finalize_box_source(&app, &state, creds, source_name).await
+}
+
+#[tauri::command]
+async fn connect_box_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    access_token: String,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let token = access_token.trim();
+    if token.is_empty() {
+        return Err("Box access token cannot be empty".to_string());
+    }
+    let creds = BoxCredentials::from_developer_token(token);
+    finalize_box_source(&app, &state, creds, source_name).await
+}
+
+#[tauri::command]
 async fn remove_source(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -324,15 +571,27 @@ async fn sync_source(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Source not found: {source_id}"))?;
 
-    if source.kind != SourceKind::LocalFs {
-        return Err(format!("Connector for {:?} is not implemented yet", source.kind));
-    }
-
-    let items = state
-        .local_connector
-        .full_scan(&source)
-        .await
-        .map_err(|e| e.to_string())?;
+    let items = match source.kind {
+        SourceKind::LocalFs => state
+            .local_connector
+            .full_scan(&source)
+            .await
+            .map_err(|e| e.to_string())?,
+        SourceKind::Box => {
+            let connector = load_box_connector(&state.store, &state.app_data_dir, &source.id).await?;
+            let scanned = connector
+                .full_scan(&source)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
+                let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
+            }
+            scanned
+        }
+        other => {
+            return Err(format!("Connector for {other:?} is not implemented yet"));
+        }
+    };
 
     let summary = state
         .store
@@ -466,15 +725,24 @@ pub fn run() {
             let extract_signal = Arc::new(Notify::new());
             let watchers = Arc::new(Mutex::new(HashMap::new()));
 
-            // Start background extraction + Tantivy indexing worker
+            // Start background extraction + Tantivy indexing worker (Local + Box)
             spawn_extraction_worker(
                 app.handle().clone(),
                 store.clone(),
                 extractor.clone(),
                 search_engine.clone(),
                 extract_signal.clone(),
+                app_data_dir.clone(),
             );
             extract_signal.notify_one();
+
+            // Start periodic Box Events API delta-sync poller
+            spawn_box_delta_poller(
+                app.handle().clone(),
+                store.clone(),
+                extract_signal.clone(),
+                app_data_dir.clone(),
+            );
 
             // Start live file watchers for all existing enabled local sources
             let existing_sources = tauri::async_runtime::block_on(store.list_sources())
@@ -513,6 +781,8 @@ pub fn run() {
             get_system_status,
             list_sources,
             add_local_source,
+            connect_box_oauth,
+            connect_box_token,
             remove_source,
             sync_source,
             trigger_extraction,

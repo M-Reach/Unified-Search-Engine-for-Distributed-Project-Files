@@ -3,7 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+  import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     Search,
     Folder,
@@ -48,6 +48,13 @@
   let loading = $state(false);
   let copied = $state(false);
   let errorMsg = $state<string | null>(null);
+  let showBoxModal = $state(false);
+  let boxAuthTab = $state<"oauth" | "token">("oauth");
+  let boxClientId = $state("");
+  let boxClientSecret = $state("");
+  let boxDevToken = $state("");
+  let boxSourceName = $state("");
+  let boxConnecting = $state(false);
   let searchInputEl: HTMLInputElement | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let unlistenSync: UnlistenFn | null = null;
@@ -186,12 +193,54 @@
     }
   }
 
+  async function handleConnectBox() {
+    errorMsg = null;
+    boxConnecting = true;
+    try {
+      let created: SourceInfo;
+      if (boxAuthTab === "oauth") {
+        if (!boxClientId.trim() || !boxClientSecret.trim()) {
+          errorMsg = "Please enter both Box Client ID and Client Secret.";
+          boxConnecting = false;
+          return;
+        }
+        created = await invoke<SourceInfo>("connect_box_oauth", {
+          clientId: boxClientId.trim(),
+          clientSecret: boxClientSecret.trim(),
+          sourceName: boxSourceName.trim() || null,
+        });
+      } else {
+        if (!boxDevToken.trim()) {
+          errorMsg = "Please enter a Box Developer Token.";
+          boxConnecting = false;
+          return;
+        }
+        created = await invoke<SourceInfo>("connect_box_token", {
+          accessToken: boxDevToken.trim(),
+          sourceName: boxSourceName.trim() || null,
+        });
+      }
+      showBoxModal = false;
+      boxClientId = "";
+      boxClientSecret = "";
+      boxDevToken = "";
+      boxSourceName = "";
+      selectedSourceId = created.id;
+      selectedFolderId = null;
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      boxConnecting = false;
+    }
+  }
+
   async function handleSyncAll() {
     loading = true;
     errorMsg = null;
     try {
       for (const src of sources) {
-        if (src.kind === "local_fs") {
+        if (src.kind === "local_fs" || src.kind === "box") {
           await invoke<SyncResultDto>("sync_source", { sourceId: src.id });
         }
       }
@@ -219,7 +268,11 @@
 
   async function handleOpenDoc(doc: DocumentRecord) {
     try {
-      await openPath(doc.path);
+      if (doc.source_kind === "box" && doc.external_id) {
+        await openUrl(`https://app.box.com/file/${doc.external_id}`);
+      } else {
+        await openPath(doc.path);
+      }
     } catch (err) {
       errorMsg = String(err);
     }
@@ -389,17 +442,30 @@
   <main class="grid flex-1 min-h-0 grid-cols-[260px_1fr_360px]">
     <!-- Left Sidebar: Sources & Folders -->
     <aside class="flex flex-col border-r border-slate-200 bg-slate-50/70 p-3 overflow-y-auto">
-      <div class="mb-2 flex items-center justify-between px-1">
+      <div class="mb-2 flex items-center justify-between gap-1 px-1">
         <span class="text-xs font-semibold uppercase tracking-wider text-slate-500">Sources</span>
-        <button
-          type="button"
-          onclick={handleAddLocalFolder}
-          disabled={loading}
-          class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-        >
-          <FolderPlus class="h-3.5 w-3.5" />
-          Add Folder
-        </button>
+        <div class="flex items-center gap-1">
+          <button
+            type="button"
+            onclick={handleAddLocalFolder}
+            disabled={loading}
+            class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            title="Add local folder"
+          >
+            <FolderPlus class="h-3.5 w-3.5" />
+            Folder
+          </button>
+          <button
+            type="button"
+            onclick={() => (showBoxModal = true)}
+            disabled={loading}
+            class="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+            title="Connect Box Cloud"
+          >
+            <Cloud class="h-3.5 w-3.5" />
+            Box
+          </button>
+        </div>
       </div>
 
       <button
@@ -521,7 +587,7 @@
                       {/if}
                     </div>
                     <p class="mt-0.5 truncate text-xs text-slate-500">
-                      Local &middot; {formatBytes(hit.document.size_bytes)} &middot; {formatDate(hit.document.modified_at)}
+                      {hit.document.source_kind === "box" ? "Box Cloud" : "Local"} &middot; {formatBytes(hit.document.size_bytes)} &middot; {formatDate(hit.document.modified_at)}
                     </p>
                     {#if hit.snippet}
                       <p class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600 [&>b]:rounded [&>b]:bg-amber-100 [&>b]:px-0.5 [&>b]:font-semibold [&>b]:text-slate-900">
@@ -568,7 +634,7 @@
                     {/if}
                   </div>
                   <p class="mt-0.5 truncate text-xs text-slate-500">
-                    Local &middot; {formatBytes(doc.size_bytes)} &middot; {formatDate(doc.modified_at)}
+                    {doc.source_kind === "box" ? "Box Cloud" : "Local"} &middot; {formatBytes(doc.size_bytes)} &middot; {formatDate(doc.modified_at)}
                   </p>
                 </div>
                 <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium {doc.index_status === 'indexed'
@@ -619,7 +685,7 @@
               onclick={() => selectedDoc && handleOpenDoc(selectedDoc)}
               class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
             >
-              <ExternalLink class="h-3.5 w-3.5" /> Open
+              <ExternalLink class="h-3.5 w-3.5" /> {selectedDoc.source_kind === "box" ? "Open in Box" : "Open"}
             </button>
             <button
               type="button"
@@ -632,13 +698,15 @@
                 <Copy class="h-3.5 w-3.5" /> Copy Path
               {/if}
             </button>
-            <button
-              type="button"
-              onclick={() => selectedDoc && handleRevealDoc(selectedDoc)}
-              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
-            >
-              <FolderOpen class="h-3.5 w-3.5" /> Show in Explorer
-            </button>
+            {#if selectedDoc.source_kind === "local_fs"}
+              <button
+                type="button"
+                onclick={() => selectedDoc && handleRevealDoc(selectedDoc)}
+                class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
+              >
+                <FolderOpen class="h-3.5 w-3.5" /> Show in Explorer
+              </button>
+            {/if}
           </div>
 
           <div class="flex flex-1 min-h-0 flex-col rounded-lg border border-slate-200 bg-white p-3.5">
@@ -687,6 +755,125 @@
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="text-slate-400">Tantivy Full-Text + Fuzzy Search &middot; Extractous &middot; Live Watcher</div>
+    <div class="text-slate-400">Local + Box Cloud &middot; Tantivy Fuzzy Search &middot; Extractous</div>
   </footer>
+
+  <!-- Connect Box Modal -->
+  {#if showBoxModal}
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+      <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <Cloud class="h-5 w-5 text-blue-600" />
+            <h2 class="text-base font-semibold text-slate-900">Connect Box Cloud</h2>
+          </div>
+          <button
+            type="button"
+            onclick={() => (showBoxModal = false)}
+            class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="mb-4 flex rounded-lg bg-slate-100 p-1 text-xs font-medium">
+          <button
+            type="button"
+            onclick={() => (boxAuthTab = "oauth")}
+            class="flex-1 rounded-md py-1.5 transition {boxAuthTab === 'oauth'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-500 hover:text-slate-700'}"
+          >
+            OAuth 2.0 (Browser)
+          </button>
+          <button
+            type="button"
+            onclick={() => (boxAuthTab = "token")}
+            class="flex-1 rounded-md py-1.5 transition {boxAuthTab === 'token'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-500 hover:text-slate-700'}"
+          >
+            Developer Token
+          </button>
+        </div>
+
+        <div class="space-y-3 text-xs">
+          <div>
+            <label for="box-name" class="mb-1 block font-medium text-slate-700">Display Name (optional)</label>
+            <input
+              id="box-name"
+              type="text"
+              bind:value={boxSourceName}
+              placeholder="e.g. Box Cloud"
+              class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+            />
+          </div>
+
+          {#if boxAuthTab === "oauth"}
+            <div>
+              <label for="box-cid" class="mb-1 block font-medium text-slate-700">Client ID</label>
+              <input
+                id="box-cid"
+                type="text"
+                bind:value={boxClientId}
+                placeholder="Box App Client ID"
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label for="box-secret" class="mb-1 block font-medium text-slate-700">Client Secret</label>
+              <input
+                id="box-secret"
+                type="password"
+                bind:value={boxClientSecret}
+                placeholder="Box App Client Secret"
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+            <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500">
+              Add <code class="font-mono text-slate-700">http://127.0.0.1:42813/callback</code> as a Redirect URI in your Box Developer Console app.
+            </p>
+          {:else}
+            <div>
+              <label for="box-tok" class="mb-1 block font-medium text-slate-700">Developer Token</label>
+              <input
+                id="box-tok"
+                type="password"
+                bind:value={boxDevToken}
+                placeholder="Paste 60-minute Box Developer Token"
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+            <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500">
+              Generate a quick test token in Box Developer Console &rarr; Configuration &rarr; Developer Token.
+            </p>
+          {/if}
+        </div>
+
+        <div class="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            onclick={() => (showBoxModal = false)}
+            disabled={boxConnecting}
+            class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onclick={handleConnectBox}
+            disabled={boxConnecting}
+            class="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {#if boxConnecting}
+              <RefreshCw class="h-3.5 w-3.5 animate-spin" />
+              {boxAuthTab === "oauth" ? "Waiting for Browser..." : "Connecting..."}
+            {:else}
+              {boxAuthTab === "oauth" ? "Sign in with Box" : "Connect"}
+            {/if}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>

@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS documents (
     UNIQUE(source_id, path)
 );
 
+CREATE TABLE IF NOT EXISTS source_credentials (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    credentials_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_documents_source ON documents(source_id);
 CREATE INDEX IF NOT EXISTS idx_documents_folder ON documents(folder_id);
 CREATE INDEX IF NOT EXISTS idx_documents_extension ON documents(extension);
@@ -733,6 +739,57 @@ impl MetadataStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(res.rows_affected())
+    }
+
+    pub async fn save_credentials(&self, source_id: &str, credentials_json: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO source_credentials (source_id, credentials_json, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(source_id) DO UPDATE SET
+                credentials_json = excluded.credentials_json,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(source_id)
+        .bind(credentials_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn get_credentials(&self, source_id: &str) -> Result<Option<String>> {
+        let val: Option<String> = sqlx::query_scalar(
+            "SELECT credentials_json FROM source_credentials WHERE source_id = ?1",
+        )
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(val)
+    }
+
+    pub async fn get_sync_cursor(&self, source_id: &str) -> Result<Option<String>> {
+        let val: Option<Option<String>> =
+            sqlx::query_scalar("SELECT sync_cursor FROM sources WHERE id = ?1")
+                .bind(source_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(val.flatten())
+    }
+
+    pub async fn set_sync_cursor(&self, source_id: &str, cursor: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE sources SET sync_cursor = ?1 WHERE id = ?2")
+            .bind(cursor)
+            .bind(source_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub async fn counts(&self) -> Result<(i64, i64, i64)> {
