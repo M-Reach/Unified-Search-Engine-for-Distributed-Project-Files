@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+chrono.workspace = true
+tantivy.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 unified-search-core.workspace = true

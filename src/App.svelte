@@ -17,21 +17,29 @@
     Trash2,
     Layers,
     Check,
+    Sparkles,
+    X,
   } from "lucide-svelte";
   import type {
     SourceInfo,
     FolderRecord,
     DocumentRecord,
+    SearchHit,
+    SearchQuery,
     SystemStatus,
     SyncResultDto,
   } from "./lib/types";
 
   const QUICK_EXTENSIONS = ["pdf", "docx", "xlsx", "txt", "md"];
+  type DateFilter = "any" | "7d" | "30d" | "year";
 
   let query = $state("");
+  let fuzzy = $state(true);
+  let dateFilter = $state<DateFilter>("any");
   let sources = $state<SourceInfo[]>([]);
   let folders = $state<FolderRecord[]>([]);
   let documents = $state<DocumentRecord[]>([]);
+  let searchHits = $state<SearchHit[]>([]);
   let selectedSourceId = $state<string | null>(null);
   let selectedFolderId = $state<string | null>(null);
   let selectedExtension = $state<string | null>(null);
@@ -40,7 +48,11 @@
   let loading = $state(false);
   let copied = $state(false);
   let errorMsg = $state<string | null>(null);
+  let searchInputEl: HTMLInputElement | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let unlistenSync: UnlistenFn | null = null;
+
+  let isSearchMode = $derived(query.trim().length > 0);
 
   function formatBytes(bytes: number): string {
     if (bytes === 0) return "0 B";
@@ -57,6 +69,20 @@
       : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
   }
 
+  function computeModifiedAfter(filter: DateFilter): string | null {
+    const now = new Date();
+    if (filter === "7d") {
+      return new Date(now.getTime() - 7 * 86400 * 1000).toISOString();
+    }
+    if (filter === "30d") {
+      return new Date(now.getTime() - 30 * 86400 * 1000).toISOString();
+    }
+    if (filter === "year") {
+      return new Date(Date.UTC(now.getUTCFullYear(), 0, 1)).toISOString();
+    }
+    return null;
+  }
+
   async function refreshAll() {
     errorMsg = null;
     try {
@@ -68,28 +94,58 @@
       status = st;
       sources = srcList;
       folders = folderList;
-      await fetchDocuments();
+      await fetchResults();
     } catch (err) {
       errorMsg = String(err);
     }
   }
 
-  async function fetchDocuments() {
+  async function fetchResults() {
     try {
-      documents = await invoke<DocumentRecord[]>("list_documents", {
-        sourceId: selectedSourceId,
-        folderId: selectedFolderId,
-        extension: selectedExtension,
-        searchText: query.trim() || null,
-        limit: 250,
-      });
-      if (selectedDoc) {
-        const updated = documents.find((d) => d.id === selectedDoc?.id) ?? null;
-        selectedDoc = updated;
+      const trimmed = query.trim();
+      if (trimmed.length > 0) {
+        const searchQuery: SearchQuery = {
+          text: trimmed,
+          filters: {
+            source_ids: selectedSourceId ? [selectedSourceId] : [],
+            source_kinds: [],
+            extensions: selectedExtension ? [selectedExtension] : [],
+            modified_after: computeModifiedAfter(dateFilter),
+            modified_before: null,
+          },
+          fuzzy,
+          limit: 100,
+          offset: 0,
+        };
+        searchHits = await invoke<SearchHit[]>("search_documents", { query: searchQuery });
+        if (selectedDoc) {
+          const updated = searchHits.find((h) => h.document.id === selectedDoc?.id)?.document ?? null;
+          selectedDoc = updated;
+        }
+      } else {
+        searchHits = [];
+        documents = await invoke<DocumentRecord[]>("list_documents", {
+          sourceId: selectedSourceId,
+          folderId: selectedFolderId,
+          extension: selectedExtension,
+          searchText: null,
+          limit: 250,
+        });
+        if (selectedDoc) {
+          const updated = documents.find((d) => d.id === selectedDoc?.id) ?? null;
+          selectedDoc = updated;
+        }
       }
     } catch (err) {
       errorMsg = String(err);
     }
+  }
+
+  function scheduleSearch() {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      fetchResults();
+    }, 150);
   }
 
   async function handleAddLocalFolder() {
@@ -190,31 +246,50 @@
   function selectAllSources() {
     selectedSourceId = null;
     selectedFolderId = null;
-    fetchDocuments();
+    fetchResults();
   }
 
   function selectSource(sourceId: string) {
     selectedSourceId = sourceId;
     selectedFolderId = null;
-    fetchDocuments();
+    fetchResults();
   }
 
   function selectFolder(sourceId: string, folderId: string) {
     selectedSourceId = sourceId;
     selectedFolderId = folderId;
-    fetchDocuments();
+    fetchResults();
   }
 
   function toggleExtension(ext: string) {
     selectedExtension = selectedExtension === ext ? null : ext;
-    fetchDocuments();
+    fetchResults();
+  }
+
+  function toggleFuzzy() {
+    fuzzy = !fuzzy;
+    if (isSearchMode) fetchResults();
+  }
+
+  function clearSearch() {
+    query = "";
+    fetchResults();
   }
 
   function foldersForSource(sourceId: string): FolderRecord[] {
     return folders.filter((f) => f.source_id === sourceId && f.parent_id === null);
   }
 
+  function handleKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      searchInputEl?.focus();
+      searchInputEl?.select();
+    }
+  }
+
   onMount(async () => {
+    window.addEventListener("keydown", handleKeydown);
     await refreshAll();
     unlistenSync = await listen<string>("sync-updated", () => {
       refreshAll();
@@ -222,25 +297,38 @@
   });
 
   onDestroy(() => {
+    window.removeEventListener("keydown", handleKeydown);
+    if (searchTimer) clearTimeout(searchTimer);
     if (unlistenSync) unlistenSync();
   });
 </script>
 
 <div class="flex h-screen flex-col bg-slate-50 text-slate-900">
   <!-- Top Search Bar & Filter Chips -->
-  <header class="flex items-center gap-3 border-b border-slate-200 bg-white px-4 py-2.5">
-    <div class="relative flex-1 max-w-2xl">
+  <header class="flex flex-wrap items-center gap-2.5 border-b border-slate-200 bg-white px-4 py-2.5">
+    <div class="relative flex-1 min-w-[260px] max-w-2xl">
       <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
       <input
+        bind:this={searchInputEl}
         type="text"
         bind:value={query}
-        oninput={() => fetchDocuments()}
-        placeholder="Search documents by name or path across all sources..."
-        class="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-sm outline-none transition focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100"
+        oninput={scheduleSearch}
+        placeholder="Full-text search across all documents... (Ctrl+K)"
+        class="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-8 text-sm outline-none transition focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100"
       />
+      {#if query}
+        <button
+          type="button"
+          onclick={clearSearch}
+          class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-600"
+          title="Clear search"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
+      {/if}
     </div>
 
-    <div class="flex items-center gap-1.5">
+    <div class="flex flex-wrap items-center gap-1.5">
       {#each QUICK_EXTENSIONS as ext}
         <button
           type="button"
@@ -253,11 +341,35 @@
         </button>
       {/each}
 
+      <select
+        bind:value={dateFilter}
+        onchange={() => fetchResults()}
+        class="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-600 outline-none hover:bg-slate-50"
+        title="Filter by modified date"
+      >
+        <option value="any">Any time</option>
+        <option value="7d">Past 7 days</option>
+        <option value="30d">Past 30 days</option>
+        <option value="year">This year</option>
+      </select>
+
+      <button
+        type="button"
+        onclick={toggleFuzzy}
+        class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium border transition {fuzzy
+          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+          : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'}"
+        title="Toggle typo-tolerant fuzzy search"
+      >
+        <Sparkles class="h-3 w-3" />
+        Fuzzy
+      </button>
+
       <button
         type="button"
         onclick={handleSyncAll}
         disabled={loading}
-        class="ml-2 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+        class="ml-1 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
         title="Re-scan all local sources"
       >
         <RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
@@ -274,7 +386,7 @@
   {/if}
 
   <!-- 3-Pane Main Workspace -->
-  <main class="grid flex-1 min-h-0 grid-cols-[260px_1fr_340px]">
+  <main class="grid flex-1 min-h-0 grid-cols-[260px_1fr_360px]">
     <!-- Left Sidebar: Sources & Folders -->
     <aside class="flex flex-col border-r border-slate-200 bg-slate-50/70 p-3 overflow-y-auto">
       <div class="mb-2 flex items-center justify-between px-1">
@@ -303,7 +415,7 @@
 
       {#if sources.length === 0}
         <div class="rounded-lg border border-dashed border-slate-300 bg-white p-3 text-xs text-slate-500">
-          Click <strong>Add Folder</strong> to connect a local project directory and start live watching.
+          Click <strong>Add Folder</strong> to connect a local project directory and start live indexing.
         </div>
       {:else}
         <ul class="space-y-2">
@@ -370,16 +482,62 @@
       {/if}
     </aside>
 
-    <!-- Center Pane: Results / Explorer -->
+    <!-- Center Pane: Search Results OR File Explorer -->
     <section class="flex flex-col border-r border-slate-200 bg-white overflow-y-auto">
       <div class="flex items-center justify-between border-b border-slate-100 px-4 py-2 text-xs text-slate-500">
         <span class="font-medium text-slate-700">
-          {query.trim() ? `Matches for "${query.trim()}"` : "Documents"}
+          {isSearchMode ? `Search Results for "${query.trim()}"` : "Documents"}
         </span>
-        <span>{documents.length} shown</span>
+        <span>
+          {isSearchMode ? `${searchHits.length} matches` : `${documents.length} shown`}
+        </span>
       </div>
 
-      {#if documents.length === 0}
+      {#if isSearchMode}
+        {#if searchHits.length === 0}
+          <div class="flex flex-1 flex-col items-center justify-center p-8 text-center text-slate-400">
+            <Search class="mb-2 h-10 w-10 text-slate-300" />
+            <p class="text-sm font-medium text-slate-600">No Full-Text Matches</p>
+            <p class="mt-1 max-w-sm text-xs text-slate-500">
+              Try different keywords, enable Fuzzy search, or clear active file type/date filters.
+            </p>
+          </div>
+        {:else}
+          <ul class="divide-y divide-slate-100">
+            {#each searchHits as hit}
+              <li>
+                <button
+                  type="button"
+                  onclick={() => (selectedDoc = hit.document)}
+                  class="flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 {selectedDoc?.id === hit.document.id ? 'bg-blue-50/70' : ''}"
+                >
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-2">
+                      <span class="truncate text-sm font-medium text-slate-900">{hit.document.name}</span>
+                      {#if hit.document.extension}
+                        <span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-600">
+                          {hit.document.extension}
+                        </span>
+                      {/if}
+                    </div>
+                    <p class="mt-0.5 truncate text-xs text-slate-500">
+                      Local &middot; {formatBytes(hit.document.size_bytes)} &middot; {formatDate(hit.document.modified_at)}
+                    </p>
+                    {#if hit.snippet}
+                      <p class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600 [&>b]:rounded [&>b]:bg-amber-100 [&>b]:px-0.5 [&>b]:font-semibold [&>b]:text-slate-900">
+                        {@html hit.snippet}
+                      </p>
+                    {/if}
+                  </div>
+                  <span class="shrink-0 rounded-full bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700">
+                    {Math.round(hit.score * 100)}%
+                  </span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      {:else if documents.length === 0}
         <div class="flex flex-1 flex-col items-center justify-center p-8 text-center text-slate-400">
           <FileText class="mb-2 h-10 w-10 text-slate-300" />
           <p class="text-sm font-medium text-slate-600">
@@ -388,7 +546,7 @@
           <p class="mt-1 max-w-sm text-xs text-slate-500">
             {sources.length === 0
               ? "Add a local folder from the sidebar to scan its files and watch for live changes."
-              : "Try clearing the search input or extension filter."}
+              : "Try clearing the extension filter."}
           </p>
         </div>
       {:else}
@@ -432,7 +590,7 @@
       <div class="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500">Preview</div>
 
       {#if selectedDoc}
-        <div class="flex flex-1 flex-col gap-3">
+        <div class="flex flex-1 min-h-0 flex-col gap-3">
           <div class="rounded-lg border border-slate-200 bg-white p-3.5">
             <h2 class="text-sm font-semibold text-slate-900 break-words">{selectedDoc.name}</h2>
             <p class="mt-1 text-xs text-slate-500 break-all">{selectedDoc.path}</p>
@@ -498,9 +656,9 @@
             {#if selectedDoc.text_preview}
               <pre class="flex-1 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-slate-700">{selectedDoc.text_preview}</pre>
             {:else if selectedDoc.index_status === "pending"}
-              <p class="text-xs text-slate-400">Extracting text in the background...</p>
+              <p class="text-xs text-slate-400">Extracting & indexing text in the background...</p>
             {:else if selectedDoc.index_status === "skipped"}
-              <p class="text-xs text-slate-400">Binary or media file — text extraction skipped.</p>
+              <p class="text-xs text-slate-400">Binary or media file — indexed by filename only.</p>
             {:else if selectedDoc.index_status === "failed"}
               <p class="text-xs text-red-600">
                 Extraction failed: {selectedDoc.error_message ?? "Unknown error"}
@@ -512,7 +670,7 @@
         </div>
       {:else}
         <div class="flex flex-1 items-center justify-center text-center text-xs text-slate-400">
-          Select a document to preview its metadata and open or reveal it.
+          Select a document to preview its metadata and extracted content.
         </div>
       {/if}
     </aside>
@@ -529,6 +687,6 @@
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="text-slate-400">Local Filesystem Connector active &middot; Live watching enabled</div>
+    <div class="text-slate-400">Tantivy Full-Text + Fuzzy Search &middot; Extractous &middot; Live Watcher</div>
   </footer>
 </div>

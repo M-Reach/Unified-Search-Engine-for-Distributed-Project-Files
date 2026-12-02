@@ -37,6 +37,28 @@ export interface DocumentRecord {
   error_message: string | null;
 }
 
+export interface SearchFilters {
+  source_ids: string[];
+  source_kinds: SourceKind[];
+  extensions: string[];
+  modified_after: string | null;
+  modified_before: string | null;
+}
+
+export interface SearchQuery {
+  text: string;
+  filters: SearchFilters;
+  fuzzy: boolean;
+  limit: number;
+  offset: number;
+}
+
+export interface SearchHit {
+  document: DocumentRecord;
+  score: number;
+  snippet: string | null;
+}
+
 export interface SyncResultDto {
   source_id: string;
   folders_synced: number;

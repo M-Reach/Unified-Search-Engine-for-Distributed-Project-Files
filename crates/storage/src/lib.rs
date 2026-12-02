@@ -688,6 +688,53 @@ impl MetadataStore {
         Ok(())
     }
 
+    /// Fetch multiple documents by ID (used to hydrate Tantivy search hits).
+    pub async fn get_documents_by_ids(&self, ids: &[String]) -> Result<HashMap<String, DocumentRecord>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = (1..=ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            r#"
+            SELECT
+                id, source_id, source_kind, folder_id, external_id,
+                name, path, extension, mime_type, size_bytes,
+                created_at, modified_at, content_hash, text_preview, index_status, error_message
+            FROM documents
+            WHERE id IN ({placeholders})
+            "#
+        );
+        let mut query = sqlx::query(&sql);
+        for id in ids {
+            query = query.bind(id);
+        }
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let doc = parse_document_row(&row);
+            map.insert(doc.id.clone(), doc);
+        }
+        Ok(map)
+    }
+
+    /// Reset previously indexed documents back to `pending` (e.g., when rebuilding an empty Tantivy index).
+    pub async fn reset_indexed_to_pending(&self) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE documents SET index_status = 'pending' WHERE index_status = 'indexed'",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn counts(&self) -> Result<(i64, i64, i64)> {
         let sources_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sources")
             .fetch_one(&self.pool)

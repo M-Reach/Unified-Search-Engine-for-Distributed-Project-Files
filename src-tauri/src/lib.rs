@@ -10,9 +10,11 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use unified_search_connectors::{Connector, LocalFsConnector};
 use unified_search_core::{
-    DocumentRecord, FolderRecord, IndexStatus, SourceInfo, SourceKind, SystemStatus,
+    DocumentRecord, FolderRecord, IndexStatus, SearchHit, SearchQuery, SourceInfo, SourceKind,
+    SystemStatus,
 };
 use unified_search_extractor::{make_preview, ExtractousExtractor, TextExtractor};
+use unified_search_index::TantivySearchEngine;
 use unified_search_storage::MetadataStore;
 use uuid::Uuid;
 
@@ -32,6 +34,7 @@ pub struct AppState {
     pub store: MetadataStore,
     pub local_connector: LocalFsConnector,
     pub extractor: Arc<ExtractousExtractor>,
+    pub search_engine: Arc<TantivySearchEngine>,
     pub extract_signal: Arc<Notify>,
     pub watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     pub app_data_dir: PathBuf,
@@ -41,6 +44,7 @@ fn spawn_extraction_worker(
     app: AppHandle,
     store: MetadataStore,
     extractor: Arc<ExtractousExtractor>,
+    search_engine: Arc<TantivySearchEngine>,
     signal: Arc<Notify>,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -60,6 +64,8 @@ fn spawn_extraction_worker(
             }
 
             let mut processed = 0usize;
+            let mut indexed_in_batch = 0usize;
+
             for doc in pending {
                 if doc.source_kind != SourceKind::LocalFs {
                     continue;
@@ -67,6 +73,12 @@ fn spawn_extraction_worker(
 
                 let path = PathBuf::from(&doc.path);
                 if !extractor.is_supported(&path) {
+                    // Still index filename & path metadata so binary files remain searchable by name
+                    if let Err(err) = search_engine.index_document(&doc, "") {
+                        warn!("failed to index metadata for {}: {}", doc.path, err);
+                    } else {
+                        indexed_in_batch += 1;
+                    }
                     if let Err(err) = store.mark_document_skipped(&doc.id).await {
                         warn!("failed to mark document skipped {}: {}", doc.path, err);
                     }
@@ -81,21 +93,33 @@ fn spawn_extraction_worker(
 
                 match extraction {
                     Ok(Ok(extracted)) => {
-                        let preview = make_preview(&extracted.text, PREVIEW_MAX_CHARS);
-                        if let Err(err) = store
-                            .mark_document_extracted(
-                                &doc.id,
-                                &preview,
-                                extracted.detected_mime.as_deref(),
-                                IndexStatus::Indexed,
-                            )
-                            .await
-                        {
-                            warn!("failed to save extracted preview for {}: {}", doc.path, err);
+                        if let Err(err) = search_engine.index_document(&doc, &extracted.text) {
+                            warn!("tantivy indexing failed for {}: {}", doc.path, err);
+                            let _ = store.mark_document_failed(&doc.id, &err.to_string()).await;
+                        } else {
+                            indexed_in_batch += 1;
+                            let preview = make_preview(&extracted.text, PREVIEW_MAX_CHARS);
+                            if let Err(err) = store
+                                .mark_document_extracted(
+                                    &doc.id,
+                                    &preview,
+                                    extracted.detected_mime.as_deref(),
+                                    IndexStatus::Indexed,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    "failed to save extracted preview for {}: {}",
+                                    doc.path, err
+                                );
+                            }
                         }
                     }
                     Ok(Err(err)) => {
                         warn!("extraction failed for {}: {}", doc.path, err);
+                        // Still index filename/path so failed PDFs can be found by name
+                        let _ = search_engine.index_document(&doc, "");
+                        indexed_in_batch += 1;
                         let _ = store.mark_document_failed(&doc.id, &err.to_string()).await;
                     }
                     Err(join_err) => {
@@ -108,7 +132,19 @@ fn spawn_extraction_worker(
 
                 processed += 1;
                 if processed % 5 == 0 {
+                    if indexed_in_batch > 0 {
+                        if let Err(err) = search_engine.commit() {
+                            warn!("tantivy commit failed: {}", err);
+                        }
+                        indexed_in_batch = 0;
+                    }
                     let _ = app.emit("sync-updated", "extractor");
+                }
+            }
+
+            if indexed_in_batch > 0 {
+                if let Err(err) = search_engine.commit() {
+                    warn!("tantivy commit failed: {}", err);
                 }
             }
 
@@ -262,6 +298,11 @@ async fn remove_source(
         handle.abort();
     }
     state
+        .search_engine
+        .delete_source_documents(&source_id)
+        .map_err(|e| e.to_string())?;
+    state.search_engine.commit().map_err(|e| e.to_string())?;
+    state
         .store
         .delete_source(&source_id)
         .await
@@ -319,6 +360,37 @@ async fn trigger_extraction(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn search_documents(
+    state: State<'_, AppState>,
+    query: SearchQuery,
+) -> Result<Vec<SearchHit>, String> {
+    let engine = state.search_engine.clone();
+    let raw_hits = tokio::task::spawn_blocking(move || engine.search(&query))
+        .await
+        .map_err(|e| format!("search task panicked: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    let ids: Vec<String> = raw_hits.iter().map(|h| h.doc_id.clone()).collect();
+    let docs_by_id = state
+        .store
+        .get_documents_by_ids(&ids)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut results = Vec::with_capacity(raw_hits.len());
+    for hit in raw_hits {
+        if let Some(doc) = docs_by_id.get(&hit.doc_id) {
+            results.push(SearchHit {
+                document: doc.clone(),
+                score: hit.score,
+                snippet: hit.snippet_html,
+            });
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
 async fn list_folders(
     state: State<'_, AppState>,
     source_id: Option<String>,
@@ -367,19 +439,39 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from(".unified-search-data"));
             let db_path = app_data_dir.join("metadata.db");
+            let index_dir = app_data_dir.join("tantivy_index");
 
             let store = tauri::async_runtime::block_on(MetadataStore::connect_file(&db_path))
                 .expect("failed to initialize SQLite metadata store");
+            let search_engine = Arc::new(
+                TantivySearchEngine::open_or_create(&index_dir)
+                    .expect("failed to initialize Tantivy search index"),
+            );
+
+            // If Tantivy index is empty but SQLite has previously extracted docs, queue them for indexing
+            if search_engine.num_docs() == 0 {
+                if let Ok((_, _, indexed_count)) = tauri::async_runtime::block_on(store.counts()) {
+                    if indexed_count > 0 {
+                        let _ = tauri::async_runtime::block_on(store.reset_indexed_to_pending());
+                        info!(
+                            "Queued {} previously extracted documents for Tantivy indexing",
+                            indexed_count
+                        );
+                    }
+                }
+            }
+
             let local_connector = LocalFsConnector::new();
             let extractor = Arc::new(ExtractousExtractor::new());
             let extract_signal = Arc::new(Notify::new());
             let watchers = Arc::new(Mutex::new(HashMap::new()));
 
-            // Start background text extraction worker
+            // Start background extraction + Tantivy indexing worker
             spawn_extraction_worker(
                 app.handle().clone(),
                 store.clone(),
                 extractor.clone(),
+                search_engine.clone(),
                 extract_signal.clone(),
             );
             extract_signal.notify_one();
@@ -410,6 +502,7 @@ pub fn run() {
                 store,
                 local_connector,
                 extractor,
+                search_engine,
                 extract_signal,
                 watchers,
                 app_data_dir,
@@ -423,6 +516,7 @@ pub fn run() {
             remove_source,
             sync_source,
             trigger_extraction,
+            search_documents,
             list_folders,
             list_documents,
         ])
