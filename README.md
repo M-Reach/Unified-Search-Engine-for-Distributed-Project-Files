@@ -9,12 +9,14 @@ A cross-platform desktop application (**Tauri 2.0 + Rust + Svelte 5**) that crea
 - **Multi-Source Connectors (Trait-based Plugin System):**
   - **Local Filesystem (`local_fs`):** Recursive directory scanning (`walkdir`), MIME & metadata extraction, and live debounced file watching (`notify`).
   - **Box Cloud (`box_api`):** OAuth 2.0 browser flow with local loopback callback (`http://127.0.0.1:42813/callback`), quick Developer Token mode, paginated folder sync, on-demand file download for extraction, and periodic Box Events API delta polling.
+  - **Email IMAP (`imap_mail` — Bonus):** TLS IMAP login, MIME parsing (`mail-parser`), indexing both email bodies (`.eml`) and PDF/Word/Excel attachments.
+  - **NAS / SFTP (`sftp` — Bonus):** Pure-Rust async SSH/SFTP (`russh` + `russh-sftp`) recursive scanning and on-demand file download (auto-skipping Synology `@eaDir` / `#recycle`).
 - **Document Text Extraction (`extractous`):**
   - Extracts text and metadata from PDFs, Word (`.doc`/`.docx`), Excel (`.xls`/`.xlsx`), PowerPoint, Markdown, CSV, JSON, XML, `.ids`, `.ifc`, and source files on a non-blocking background worker pool.
   - Skips binary media/archives cleanly while still keeping them searchable by filename.
-- **Full-Text & Fuzzy Search (`tantivy`):**
-  - BM25 relevance ranking with boosted filename (3x) and path (1.5x) fields.
-  - Typo-tolerant **fuzzy matching** (Levenshtein distance 1 with transpositions), highlighted match snippets, and faceted filtering by **source**, **file type**, and **modified date**.
+- **Full-Text, Fuzzy & Semantic Vector Search (`tantivy` + 384-dim embeddings):**
+  - BM25 relevance ranking with boosted filename (3x) and path (1.5x) fields, typo-tolerant **fuzzy matching**, highlighted match snippets, and faceted filtering by **source**, **file type**, and **modified date**.
+  - **Semantic & Hybrid Search (Bonus):** Local 384-dimensional subword & bigram vector embeddings stored in SQLite (`document_embeddings`) with Cosine Similarity and **Reciprocal Rank Fusion (RRF)** combining Tantivy BM25 + vector similarity.
 - **Hybrid Explorer + Search-First UI (`Svelte 5 + Tailwind CSS`):**
   - 3-pane layout: recursive expandable folder tree sidebar, ranked results/explorer list, and metadata + extracted text preview pane with **Open / Open in Box**, **Copy Path**, and **Show in Explorer** actions.
   - Keyboard shortcuts: `Ctrl+K` (focus search), `↑`/`↓` (navigate documents), `Esc` (clear search / close modal).

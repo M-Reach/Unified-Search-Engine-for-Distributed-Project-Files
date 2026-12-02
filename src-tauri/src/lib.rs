@@ -13,14 +13,17 @@ use tracing_subscriber::EnvFilter;
 use unified_search_connectors::{
     await_oauth_callback, build_authorize_url, exchange_code_for_tokens, refresh_access_token,
     BoxConnector, BoxCredentials, BoxOAuthConfig, Connector, ImapConnector, ImapCredentials,
-    LocalFsConnector, BOX_OAUTH_CALLBACK_PORT,
+    LocalFsConnector, SftpConnector, SftpCredentials, BOX_OAUTH_CALLBACK_PORT,
 };
 use unified_search_core::{
-    DocumentRecord, FolderRecord, IndexStatus, SearchHit, SearchQuery, SourceInfo, SourceKind,
-    SystemStatus,
+    DocumentRecord, FolderRecord, IndexStatus, SearchHit, SearchMode, SearchQuery, SourceInfo,
+    SourceKind, SystemStatus,
 };
 use unified_search_extractor::{make_preview, ExtractousExtractor, TextExtractor};
-use unified_search_index::TantivySearchEngine;
+use unified_search_index::{
+    cosine_similarity, decode_vector, encode_vector, reciprocal_rank_fusion,
+    LocalSemanticEmbedder, RawSearchHit, TantivySearchEngine, EMBEDDING_DIM,
+};
 use unified_search_storage::MetadataStore;
 use uuid::Uuid;
 
@@ -41,6 +44,7 @@ pub struct AppState {
     pub local_connector: LocalFsConnector,
     pub extractor: Arc<ExtractousExtractor>,
     pub search_engine: Arc<TantivySearchEngine>,
+    pub embedder: Arc<LocalSemanticEmbedder>,
     pub extract_signal: Arc<Notify>,
     pub watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     pub app_data_dir: PathBuf,
@@ -97,11 +101,29 @@ async fn load_imap_connector(
     Ok(ImapConnector::new(creds, app_data_dir.join("imap_cache")))
 }
 
+async fn load_sftp_connector(
+    store: &MetadataStore,
+    app_data_dir: &Path,
+    source_id: &str,
+) -> Result<SftpConnector, String> {
+    let raw = store
+        .get_credentials(source_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No SFTP credentials stored for source {source_id}"))?;
+
+    let creds: SftpCredentials =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt SFTP credentials: {e}"))?;
+
+    Ok(SftpConnector::new(creds, app_data_dir.join("sftp_cache")))
+}
+
 fn spawn_extraction_worker(
     app: AppHandle,
     store: MetadataStore,
     extractor: Arc<ExtractousExtractor>,
     search_engine: Arc<TantivySearchEngine>,
+    embedder: Arc<LocalSemanticEmbedder>,
     signal: Arc<Notify>,
     app_data_dir: PathBuf,
 ) {
@@ -133,6 +155,15 @@ fn spawn_extraction_worker(
                     } else {
                         indexed_in_batch += 1;
                     }
+                    let vec = embedder.embed(&doc.name);
+                    let _ = store
+                        .upsert_embedding(
+                            &doc.id,
+                            embedder.model_name(),
+                            EMBEDDING_DIM as i64,
+                            &encode_vector(&vec),
+                        )
+                        .await;
                     if let Err(err) = store.mark_document_skipped(&doc.id).await {
                         warn!("failed to mark document skipped {}: {}", doc.path, err);
                     }
@@ -207,10 +238,37 @@ fn spawn_extraction_worker(
                             }
                         }
                     }
-                    _ => {
-                        let _ = store.mark_document_skipped(&doc.id).await;
-                        processed += 1;
-                        continue;
+                    SourceKind::Sftp => {
+                        let Some(ext_id) = doc.external_id.as_deref() else {
+                            let _ = store
+                                .mark_document_failed(&doc.id, "missing SFTP remote path")
+                                .await;
+                            processed += 1;
+                            continue;
+                        };
+                        match load_sftp_connector(&store, &app_data_dir, &doc.source_id).await {
+                            Ok(connector) => {
+                                match connector.download_file_with_name(ext_id, &doc.name).await {
+                                    Ok(p) => (p, true),
+                                    Err(err) => {
+                                        warn!("SFTP download failed for {}: {}", doc.name, err);
+                                        let _ = search_engine.index_document(&doc, "");
+                                        indexed_in_batch += 1;
+                                        let _ = store
+                                            .mark_document_failed(&doc.id, &err.to_string())
+                                            .await;
+                                        processed += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!("SFTP connector load failed: {}", err);
+                                let _ = store.mark_document_failed(&doc.id, &err).await;
+                                processed += 1;
+                                continue;
+                            }
+                        }
                     }
                 };
 
@@ -230,6 +288,16 @@ fn spawn_extraction_worker(
                             let _ = store.mark_document_failed(&doc.id, &err.to_string()).await;
                         } else {
                             indexed_in_batch += 1;
+                            let embed_input = format!("{} {}", doc.name, extracted.text);
+                            let vec = embedder.embed(&embed_input);
+                            let _ = store
+                                .upsert_embedding(
+                                    &doc.id,
+                                    embedder.model_name(),
+                                    EMBEDDING_DIM as i64,
+                                    &encode_vector(&vec),
+                                )
+                                .await;
                             let preview = make_preview(&extracted.text, PREVIEW_MAX_CHARS);
                             if let Err(err) = store
                                 .mark_document_extracted(
@@ -677,6 +745,96 @@ async fn connect_imap_source(
 }
 
 #[tauri::command]
+async fn connect_sftp_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    port: Option<u16>,
+    username: String,
+    password: String,
+    remote_path: Option<String>,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let host = host.trim().to_string();
+    let username = username.trim().to_string();
+    if host.is_empty() || username.is_empty() || password.is_empty() {
+        return Err("SFTP host, username, and password are required".to_string());
+    }
+
+    let rpath = remote_path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/".to_string());
+
+    let creds = SftpCredentials::new(
+        host.clone(),
+        port.unwrap_or(22),
+        username,
+        password,
+        rpath,
+    );
+
+    let connector = SftpConnector::new(creds.clone(), state.app_data_dir.join("sftp_cache"));
+    connector
+        .verify_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let display_name = source_name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("NAS ({host})"));
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: display_name,
+        kind: SourceKind::Sftp,
+        root_path: format!("{}:{}{}", creds.host, creds.port, creds.remote_path),
+        enabled: true,
+        last_synced_at: None,
+    };
+
+    state
+        .store
+        .upsert_source(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_credentials(&source.id, &creds_json)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, SourceKind::Sftp, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    info!(
+        "Connected SFTP source '{}' ({}): {} folders, {} docs",
+        source.name, source.root_path, summary.folders_synced, summary.documents_added
+    );
+
+    state.extract_signal.notify_one();
+    let _ = app.emit("sync-updated", &source.id);
+
+    state
+        .store
+        .get_source(&source.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "SFTP source disappeared after insert".to_string())
+}
+
+#[tauri::command]
 async fn remove_source(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -737,8 +895,13 @@ async fn sync_source(
                 .await
                 .map_err(|e| e.to_string())?
         }
-        other => {
-            return Err(format!("Connector for {other:?} is not implemented yet"));
+        SourceKind::Sftp => {
+            let connector =
+                load_sftp_connector(&state.store, &state.app_data_dir, &source.id).await?;
+            connector
+                .full_scan(&source)
+                .await
+                .map_err(|e| e.to_string())?
         }
     };
 
@@ -772,26 +935,101 @@ async fn search_documents(
     state: State<'_, AppState>,
     query: SearchQuery,
 ) -> Result<Vec<SearchHit>, String> {
-    let engine = state.search_engine.clone();
-    let raw_hits = tokio::task::spawn_blocking(move || engine.search(&query))
-        .await
-        .map_err(|e| format!("search task panicked: {e}"))?
-        .map_err(|e| e.to_string())?;
+    let limit = query.limit.clamp(1, 200);
 
-    let ids: Vec<String> = raw_hits.iter().map(|h| h.doc_id.clone()).collect();
+    let keyword_hits: Vec<RawSearchHit> = match query.mode {
+        SearchMode::Keyword | SearchMode::Hybrid => {
+            let engine = state.search_engine.clone();
+            let q = query.clone();
+            tokio::task::spawn_blocking(move || engine.search(&q))
+                .await
+                .map_err(|e| format!("search task panicked: {e}"))?
+                .map_err(|e| e.to_string())?
+        }
+        SearchMode::Semantic => Vec::new(),
+    };
+
+    let semantic_ranked: Vec<(String, f32)> = match query.mode {
+        SearchMode::Semantic | SearchMode::Hybrid => {
+            let source_id = query.filters.source_ids.first().map(String::as_str);
+            let source_kind = query.filters.source_kinds.first().copied();
+            let extension = query.filters.extensions.first().map(String::as_str);
+            let rows = state
+                .store
+                .load_embeddings_filtered(
+                    source_id,
+                    source_kind,
+                    extension,
+                    query.filters.modified_after,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let q_vec = state.embedder.embed(&query.text);
+            let mut scored: Vec<(String, f32)> = rows
+                .into_iter()
+                .map(|(doc_id, blob)| {
+                    let v = decode_vector(&blob);
+                    let sim = cosine_similarity(&q_vec, &v);
+                    (doc_id, sim)
+                })
+                .filter(|(_, sim)| *sim > 0.08)
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(limit);
+            scored
+        }
+        SearchMode::Keyword => Vec::new(),
+    };
+
+    let combined: Vec<RawSearchHit> = match query.mode {
+        SearchMode::Keyword => keyword_hits,
+        SearchMode::Semantic => {
+            let max_sim = semantic_ranked
+                .first()
+                .map(|(_, s)| *s)
+                .unwrap_or(1.0)
+                .max(1e-5);
+            semantic_ranked
+                .into_iter()
+                .map(|(doc_id, sim)| RawSearchHit {
+                    doc_id,
+                    score: (sim / max_sim).clamp(0.0, 1.0),
+                    snippet_html: None,
+                })
+                .collect()
+        }
+        SearchMode::Hybrid => reciprocal_rank_fusion(&keyword_hits, &semantic_ranked, limit),
+    };
+
+    let ids: Vec<String> = combined.iter().map(|h| h.doc_id.clone()).collect();
     let docs_by_id = state
         .store
         .get_documents_by_ids(&ids)
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut results = Vec::with_capacity(raw_hits.len());
-    for hit in raw_hits {
+    let mut results = Vec::with_capacity(combined.len());
+    for hit in combined {
         if let Some(doc) = docs_by_id.get(&hit.doc_id) {
+            let snippet = hit.snippet_html.or_else(|| {
+                doc.text_preview.as_deref().map(|p| {
+                    let excerpt: String = p.chars().take(180).collect();
+                    let escaped = excerpt
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    if p.chars().count() > 180 {
+                        format!("{escaped}…")
+                    } else {
+                        escaped
+                    }
+                })
+            });
             results.push(SearchHit {
                 document: doc.clone(),
                 score: hit.score,
-                snippet: hit.snippet_html,
+                snippet,
             });
         }
     }
@@ -873,15 +1111,17 @@ pub fn run() {
 
             let local_connector = LocalFsConnector::new();
             let extractor = Arc::new(ExtractousExtractor::new());
+            let embedder = Arc::new(LocalSemanticEmbedder::new());
             let extract_signal = Arc::new(Notify::new());
             let watchers = Arc::new(Mutex::new(HashMap::new()));
 
-            // Start background extraction + Tantivy indexing worker (Local + Box)
+            // Start background extraction + Tantivy + vector embedding worker
             spawn_extraction_worker(
                 app.handle().clone(),
                 store.clone(),
                 extractor.clone(),
                 search_engine.clone(),
+                embedder.clone(),
                 extract_signal.clone(),
                 app_data_dir.clone(),
             );
@@ -922,6 +1162,7 @@ pub fn run() {
                 local_connector,
                 extractor,
                 search_engine,
+                embedder,
                 extract_signal,
                 watchers,
                 app_data_dir,
@@ -935,6 +1176,7 @@ pub fn run() {
             connect_box_oauth,
             connect_box_token,
             connect_imap_source,
+            connect_sftp_source,
             remove_source,
             sync_source,
             trigger_extraction,

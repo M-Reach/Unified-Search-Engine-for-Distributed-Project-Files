@@ -45,10 +45,13 @@ export interface SearchFilters {
   modified_before: string | null;
 }
 
+export type SearchMode = "keyword" | "semantic" | "hybrid";
+
 export interface SearchQuery {
   text: string;
   filters: SearchFilters;
   fuzzy: boolean;
+  mode: SearchMode;
   limit: number;
   offset: number;
 }

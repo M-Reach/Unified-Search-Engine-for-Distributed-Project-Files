@@ -6,6 +6,7 @@
 pub mod box_api;
 pub mod imap_mail;
 pub mod local_fs;
+pub mod sftp;
 
 pub use box_api::{
     await_oauth_callback, build_authorize_url, exchange_code_for_tokens, refresh_access_token,
@@ -14,4 +15,5 @@ pub use box_api::{
 };
 pub use imap_mail::{ImapConnector, ImapCredentials};
 pub use local_fs::LocalFsConnector;
+pub use sftp::{SftpConnector, SftpCredentials};
 pub use unified_search_core::{ChangeEvent, ChangeKind, Connector, ConnectorCapabilities};

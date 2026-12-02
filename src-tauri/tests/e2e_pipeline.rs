@@ -2,7 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use unified_search_connectors::{Connector, LocalFsConnector};
-use unified_search_core::{IndexStatus, SearchFilters, SearchQuery, SourceInfo, SourceKind};
+use unified_search_core::{
+    IndexStatus, SearchFilters, SearchMode, SearchQuery, SourceInfo, SourceKind,
+};
 use unified_search_extractor::{make_preview, ExtractousExtractor, TextExtractor};
 use unified_search_index::TantivySearchEngine;
 use unified_search_storage::MetadataStore;
@@ -96,6 +98,7 @@ async fn end_to_end_scan_extract_index_and_fuzzy_search() {
                 ..Default::default()
             },
             fuzzy: true,
+            mode: SearchMode::Keyword,
             limit: 10,
             offset: 0,
         })
@@ -121,6 +124,7 @@ async fn end_to_end_scan_extract_index_and_fuzzy_search() {
             text: "coordinaton".to_string(),
             filters: SearchFilters::default(),
             fuzzy: true,
+            mode: SearchMode::Keyword,
             limit: 10,
             offset: 0,
         })

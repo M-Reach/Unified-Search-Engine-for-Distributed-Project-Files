@@ -108,11 +108,22 @@ pub struct SearchFilters {
     pub modified_before: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Keyword,
+    Semantic,
+    Hybrid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchQuery {
     pub text: String,
     pub filters: SearchFilters,
     pub fuzzy: bool,
+    #[serde(default)]
+    pub mode: SearchMode,
     pub limit: usize,
     pub offset: usize,
 }

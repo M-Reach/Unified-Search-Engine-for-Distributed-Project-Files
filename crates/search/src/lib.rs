@@ -1,4 +1,12 @@
-//! Full-text search engine with fuzzy matching and faceted metadata filtering powered by Tantivy.
+//! Full-text search engine with fuzzy matching, faceted filtering (Tantivy),
+//! and local vector embeddings for semantic / hybrid search.
+
+pub mod semantic;
+
+pub use semantic::{
+    cosine_similarity, decode_vector, encode_vector, reciprocal_rank_fusion,
+    LocalSemanticEmbedder, EMBEDDING_DIM, EMBEDDING_MODEL_NAME,
+};
 
 use std::ops::Bound;
 use std::path::Path;
@@ -426,6 +434,7 @@ mod tests {
                 text: "smrat bulding".to_string(),
                 filters: SearchFilters::default(),
                 fuzzy: true,
+                mode: unified_search_core::SearchMode::Keyword,
                 limit: 10,
                 offset: 0,
             })
@@ -442,6 +451,7 @@ mod tests {
                     ..Default::default()
                 },
                 fuzzy: true,
+                mode: unified_search_core::SearchMode::Keyword,
                 limit: 10,
                 offset: 0,
             })
@@ -463,6 +473,7 @@ mod tests {
                     ..Default::default()
                 },
                 fuzzy: true,
+                mode: unified_search_core::SearchMode::Keyword,
                 limit: 10,
                 offset: 0,
             })
