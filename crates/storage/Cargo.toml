@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 chrono.workspace = true
+keyring.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

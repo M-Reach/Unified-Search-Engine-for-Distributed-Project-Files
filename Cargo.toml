@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Software Lab 2026"]
 
@@ -20,6 +20,7 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 extractous = "0.3.0"
 imap = "2.4"
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }
 mail-parser = "1.0"
 mime_guess = "2.0"
 native-tls = "0.2"

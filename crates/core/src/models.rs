@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum SourceKind {
     LocalFs,
     Box,
+    GoogleDrive,
+    OneDrive,
     Imap,
     Sftp,
 }
@@ -15,6 +17,8 @@ impl SourceKind {
         match self {
             SourceKind::LocalFs => "local_fs",
             SourceKind::Box => "box",
+            SourceKind::GoogleDrive => "google_drive",
+            SourceKind::OneDrive => "onedrive",
             SourceKind::Imap => "imap",
             SourceKind::Sftp => "sftp",
         }
@@ -23,6 +27,8 @@ impl SourceKind {
     pub fn from_str_lossy(value: &str) -> Self {
         match value {
             "box" => SourceKind::Box,
+            "google_drive" => SourceKind::GoogleDrive,
+            "onedrive" => SourceKind::OneDrive,
             "imap" => SourceKind::Imap,
             "sftp" => SourceKind::Sftp,
             _ => SourceKind::LocalFs,

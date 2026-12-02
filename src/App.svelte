@@ -79,6 +79,13 @@
   let sftpRemotePath = $state("/projects");
   let sftpSourceName = $state("");
   let sftpConnecting = $state(false);
+  let cloudModalProvider = $state<"gdrive" | "onedrive" | null>(null);
+  let cloudAuthTab = $state<"oauth" | "token">("oauth");
+  let cloudClientId = $state("");
+  let cloudClientSecret = $state("");
+  let cloudAccessToken = $state("");
+  let cloudSourceName = $state("");
+  let cloudConnecting = $state(false);
   let searchInputEl: HTMLInputElement | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let unlistenSync: UnlistenFn | null = null;
@@ -320,19 +327,62 @@
     }
   }
 
+  async function handleConnectCloudProvider() {
+    if (!cloudModalProvider) return;
+    errorMsg = null;
+    cloudConnecting = true;
+    try {
+      const isGdrive = cloudModalProvider === "gdrive";
+      let created: SourceInfo;
+      if (cloudAuthTab === "oauth") {
+        if (!cloudClientId.trim() || !cloudClientSecret.trim()) {
+          errorMsg = "Please enter both Client ID and Client Secret.";
+          cloudConnecting = false;
+          return;
+        }
+        created = await invoke<SourceInfo>(
+          isGdrive ? "connect_gdrive_oauth" : "connect_onedrive_oauth",
+          {
+            clientId: cloudClientId.trim(),
+            clientSecret: cloudClientSecret.trim(),
+            sourceName: cloudSourceName.trim() || null,
+          }
+        );
+      } else {
+        if (!cloudAccessToken.trim()) {
+          errorMsg = "Please enter an OAuth Access Token.";
+          cloudConnecting = false;
+          return;
+        }
+        created = await invoke<SourceInfo>(
+          isGdrive ? "connect_gdrive_token" : "connect_onedrive_token",
+          {
+            accessToken: cloudAccessToken.trim(),
+            sourceName: cloudSourceName.trim() || null,
+          }
+        );
+      }
+      cloudModalProvider = null;
+      cloudClientId = "";
+      cloudClientSecret = "";
+      cloudAccessToken = "";
+      cloudSourceName = "";
+      selectedSourceId = created.id;
+      selectedFolderId = null;
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      cloudConnecting = false;
+    }
+  }
+
   async function handleSyncAll() {
     loading = true;
     errorMsg = null;
     try {
       for (const src of sources) {
-        if (
-          src.kind === "local_fs" ||
-          src.kind === "box" ||
-          src.kind === "imap" ||
-          src.kind === "sftp"
-        ) {
-          await invoke<SyncResultDto>("sync_source", { sourceId: src.id });
-        }
+        await invoke<SyncResultDto>("sync_source", { sourceId: src.id });
       }
       await refreshAll();
     } catch (err) {
@@ -360,11 +410,32 @@
     try {
       if (doc.source_kind === "box" && doc.external_id) {
         await openUrl(`https://app.box.com/file/${doc.external_id}`);
+      } else if (doc.source_kind === "google_drive" && doc.external_id) {
+        await openUrl(`https://drive.google.com/file/d/${doc.external_id}/view`);
+      } else if (doc.source_kind === "onedrive" && doc.external_id) {
+        await openUrl(`https://onedrive.live.com/?id=${encodeURIComponent(doc.external_id)}`);
       } else {
         await openPath(doc.path);
       }
     } catch (err) {
       errorMsg = String(err);
+    }
+  }
+
+  function sourceKindLabel(kind: SourceKind): string {
+    switch (kind) {
+      case "box":
+        return "Box Cloud";
+      case "google_drive":
+        return "Google Drive";
+      case "onedrive":
+        return "OneDrive";
+      case "imap":
+        return "Email (IMAP)";
+      case "sftp":
+        return "NAS / SFTP";
+      default:
+        return "Local";
     }
   }
 
@@ -439,13 +510,15 @@
         showImapModal = false;
       } else if (showSftpModal) {
         showSftpModal = false;
+      } else if (cloudModalProvider) {
+        cloudModalProvider = null;
       } else if (query) {
         clearSearch();
       }
       return;
     }
 
-    if (showBoxModal || showImapModal || showSftpModal) return;
+    if (showBoxModal || showImapModal || showSftpModal || cloudModalProvider) return;
 
     const visibleDocs = isSearchMode ? searchHits.map((h) => h.document) : documents;
     if (visibleDocs.length === 0) return;
@@ -553,6 +626,24 @@
             : 'text-slate-500 hover:text-slate-700'}"
         >
           Box
+        </button>
+        <button
+          type="button"
+          onclick={() => setSourceKind("google_drive")}
+          class="rounded-md px-2 py-0.5 transition {sourceKindFilter === 'google_drive'
+            ? 'bg-white text-emerald-700 shadow-xs'
+            : 'text-slate-500 hover:text-slate-700'}"
+        >
+          GDrive
+        </button>
+        <button
+          type="button"
+          onclick={() => setSourceKind("onedrive")}
+          class="rounded-md px-2 py-0.5 transition {sourceKindFilter === 'onedrive'
+            ? 'bg-white text-sky-700 shadow-xs'
+            : 'text-slate-500 hover:text-slate-700'}"
+        >
+          OneDrive
         </button>
         <button
           type="button"
@@ -666,6 +757,32 @@
         >
           <Server class="h-3.5 w-3.5" />
           NAS/SFTP
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            cloudAuthTab = "oauth";
+            cloudModalProvider = "gdrive";
+          }}
+          disabled={loading}
+          class="inline-flex items-center justify-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+          title="Connect Google Drive"
+        >
+          <Cloud class="h-3.5 w-3.5" />
+          GDrive
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            cloudAuthTab = "oauth";
+            cloudModalProvider = "onedrive";
+          }}
+          disabled={loading}
+          class="inline-flex items-center justify-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-1.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50"
+          title="Connect OneDrive"
+        >
+          <Cloud class="h-3.5 w-3.5" />
+          OneDrive
         </button>
       </div>
 
@@ -781,7 +898,7 @@
                       {/if}
                     </div>
                     <p class="mt-0.5 truncate text-xs text-slate-500">
-                      {hit.document.source_kind === "box" ? "Box Cloud" : hit.document.source_kind === "imap" ? "Email (IMAP)" : hit.document.source_kind === "sftp" ? "NAS / SFTP" : "Local"} &middot; {formatBytes(hit.document.size_bytes)} &middot; {formatDate(hit.document.modified_at)}
+                      {sourceKindLabel(hit.document.source_kind)} &middot; {formatBytes(hit.document.size_bytes)} &middot; {formatDate(hit.document.modified_at)}
                     </p>
                     {#if hit.snippet}
                       <p class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600 [&>b]:rounded [&>b]:bg-amber-100 [&>b]:px-0.5 [&>b]:font-semibold [&>b]:text-slate-900">
@@ -828,7 +945,7 @@
                     {/if}
                   </div>
                   <p class="mt-0.5 truncate text-xs text-slate-500">
-                    {doc.source_kind === "box" ? "Box Cloud" : doc.source_kind === "imap" ? "Email (IMAP)" : doc.source_kind === "sftp" ? "NAS / SFTP" : "Local"} &middot; {formatBytes(doc.size_bytes)} &middot; {formatDate(doc.modified_at)}
+                    {sourceKindLabel(doc.source_kind)} &middot; {formatBytes(doc.size_bytes)} &middot; {formatDate(doc.modified_at)}
                   </p>
                 </div>
                 <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium {doc.index_status === 'indexed'
@@ -874,13 +991,16 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            {#if selectedDoc.source_kind === "local_fs" || selectedDoc.source_kind === "box"}
+            {#if selectedDoc.source_kind === "local_fs" || selectedDoc.source_kind === "box" || selectedDoc.source_kind === "google_drive" || selectedDoc.source_kind === "onedrive"}
               <button
                 type="button"
                 onclick={() => selectedDoc && handleOpenDoc(selectedDoc)}
                 class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50"
               >
-                <ExternalLink class="h-3.5 w-3.5" /> {selectedDoc.source_kind === "box" ? "Open in Box" : "Open"}
+                <ExternalLink class="h-3.5 w-3.5" />
+                {selectedDoc.source_kind === "local_fs"
+                  ? "Open"
+                  : `Open in ${sourceKindLabel(selectedDoc.source_kind)}`}
               </button>
             {/if}
             <button
@@ -951,8 +1071,127 @@
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="text-slate-400">Local + Box + Email + NAS/SFTP &middot; Hybrid Tantivy + Vector Search</div>
+    <div class="text-slate-400">v0.2.0 &middot; OS Keyring Secured &middot; Local, Box, GDrive, OneDrive, Email, NAS</div>
   </footer>
+
+  <!-- Connect Google Drive / OneDrive Modal -->
+  {#if cloudModalProvider}
+    {@const isGdrive = cloudModalProvider === "gdrive"}
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+      <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <Cloud class="h-5 w-5 {isGdrive ? 'text-emerald-600' : 'text-sky-600'}" />
+            <h2 class="text-base font-semibold text-slate-900">
+              Connect {isGdrive ? "Google Drive" : "OneDrive"}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onclick={() => (cloudModalProvider = null)}
+            class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="mb-4 flex rounded-lg bg-slate-100 p-1 text-xs font-medium">
+          <button
+            type="button"
+            onclick={() => (cloudAuthTab = "oauth")}
+            class="flex-1 rounded-md py-1.5 transition {cloudAuthTab === 'oauth'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-500 hover:text-slate-700'}"
+          >
+            OAuth 2.0 (Browser)
+          </button>
+          <button
+            type="button"
+            onclick={() => (cloudAuthTab = "token")}
+            class="flex-1 rounded-md py-1.5 transition {cloudAuthTab === 'token'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-500 hover:text-slate-700'}"
+          >
+            Access Token
+          </button>
+        </div>
+
+        <div class="space-y-3 text-xs">
+          <div>
+            <label for="cloud-name" class="mb-1 block font-medium text-slate-700">Display Name (optional)</label>
+            <input
+              id="cloud-name"
+              type="text"
+              bind:value={cloudSourceName}
+              placeholder={isGdrive ? "e.g. Project Google Drive" : "e.g. Work OneDrive"}
+              class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+            />
+          </div>
+
+          {#if cloudAuthTab === "oauth"}
+            <div>
+              <label for="cloud-cid" class="mb-1 block font-medium text-slate-700">Client ID</label>
+              <input
+                id="cloud-cid"
+                type="text"
+                bind:value={cloudClientId}
+                placeholder={isGdrive ? "Google Cloud OAuth Client ID" : "Azure App Client ID"}
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label for="cloud-secret" class="mb-1 block font-medium text-slate-700">Client Secret</label>
+              <input
+                id="cloud-secret"
+                type="password"
+                bind:value={cloudClientSecret}
+                placeholder="OAuth Client Secret"
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+            <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500">
+              Redirect URI: <code class="font-mono text-slate-700">{isGdrive ? "http://127.0.0.1:42814/callback" : "http://127.0.0.1:42815/callback"}</code>. Tokens are stored securely in your OS Keyring.
+            </p>
+          {:else}
+            <div>
+              <label for="cloud-tok" class="mb-1 block font-medium text-slate-700">OAuth Access Token</label>
+              <input
+                id="cloud-tok"
+                type="password"
+                bind:value={cloudAccessToken}
+                placeholder="Paste OAuth2 Bearer Access Token"
+                class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+          {/if}
+        </div>
+
+        <div class="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            onclick={() => (cloudModalProvider = null)}
+            disabled={cloudConnecting}
+            class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onclick={handleConnectCloudProvider}
+            disabled={cloudConnecting}
+            class="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {#if cloudConnecting}
+              <RefreshCw class="h-3.5 w-3.5 animate-spin" />
+              {cloudAuthTab === "oauth" ? "Waiting for Browser..." : "Connecting..."}
+            {:else}
+              {cloudAuthTab === "oauth" ? `Sign in with ${isGdrive ? "Google" : "Microsoft"}` : "Connect"}
+            {/if}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   <!-- Connect NAS / SFTP Modal -->
   {#if showSftpModal}

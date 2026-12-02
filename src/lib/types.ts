@@ -1,4 +1,4 @@
-export type SourceKind = "local_fs" | "box" | "imap" | "sftp";
+export type SourceKind = "local_fs" | "box" | "google_drive" | "onedrive" | "imap" | "sftp";
 
 export interface SourceInfo {
   id: string;

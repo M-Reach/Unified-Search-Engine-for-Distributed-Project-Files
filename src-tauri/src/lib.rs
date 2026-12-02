@@ -11,9 +11,14 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use unified_search_connectors::{
-    await_oauth_callback, build_authorize_url, exchange_code_for_tokens, refresh_access_token,
-    BoxConnector, BoxCredentials, BoxOAuthConfig, Connector, ImapConnector, ImapCredentials,
-    LocalFsConnector, SftpConnector, SftpCredentials, BOX_OAUTH_CALLBACK_PORT,
+    await_oauth_callback, build_authorize_url, build_gdrive_authorize_url,
+    build_onedrive_authorize_url, exchange_code_for_tokens, exchange_gdrive_code,
+    exchange_onedrive_code, refresh_access_token, refresh_gdrive_token, refresh_onedrive_token,
+    BoxConnector, BoxCredentials, BoxOAuthConfig, Connector, GoogleDriveConnector,
+    GoogleDriveCredentials, GoogleDriveOAuthConfig, ImapConnector, ImapCredentials,
+    LocalFsConnector, OneDriveConnector, OneDriveCredentials, OneDriveOAuthConfig, SftpConnector,
+    SftpCredentials, BOX_OAUTH_CALLBACK_PORT, GDRIVE_OAUTH_CALLBACK_PORT,
+    ONEDRIVE_OAUTH_CALLBACK_PORT,
 };
 use unified_search_core::{
     DocumentRecord, FolderRecord, IndexStatus, SearchHit, SearchMode, SearchQuery, SourceInfo,
@@ -116,6 +121,70 @@ async fn load_sftp_connector(
         serde_json::from_str(&raw).map_err(|e| format!("corrupt SFTP credentials: {e}"))?;
 
     Ok(SftpConnector::new(creds, app_data_dir.join("sftp_cache")))
+}
+
+async fn load_gdrive_connector(
+    store: &MetadataStore,
+    app_data_dir: &Path,
+    source_id: &str,
+) -> Result<GoogleDriveConnector, String> {
+    let raw = store
+        .get_credentials(source_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No Google Drive credentials stored for source {source_id}"))?;
+
+    let mut creds: GoogleDriveCredentials = serde_json::from_str(&raw)
+        .map_err(|e| format!("corrupt Google Drive credentials: {e}"))?;
+
+    if creds.needs_refresh() {
+        match refresh_gdrive_token(&creds).await {
+            Ok(refreshed) => {
+                if let Ok(json) = serde_json::to_string(&refreshed) {
+                    let _ = store.save_credentials(source_id, &json).await;
+                }
+                creds = refreshed;
+            }
+            Err(err) => warn!("Google Drive token refresh failed for {}: {}", source_id, err),
+        }
+    }
+
+    Ok(GoogleDriveConnector::new(
+        creds.access_token,
+        app_data_dir.join("gdrive_cache"),
+    ))
+}
+
+async fn load_onedrive_connector(
+    store: &MetadataStore,
+    app_data_dir: &Path,
+    source_id: &str,
+) -> Result<OneDriveConnector, String> {
+    let raw = store
+        .get_credentials(source_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No OneDrive credentials stored for source {source_id}"))?;
+
+    let mut creds: OneDriveCredentials =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt OneDrive credentials: {e}"))?;
+
+    if creds.needs_refresh() {
+        match refresh_onedrive_token(&creds).await {
+            Ok(refreshed) => {
+                if let Ok(json) = serde_json::to_string(&refreshed) {
+                    let _ = store.save_credentials(source_id, &json).await;
+                }
+                creds = refreshed;
+            }
+            Err(err) => warn!("OneDrive token refresh failed for {}: {}", source_id, err),
+        }
+    }
+
+    Ok(OneDriveConnector::new(
+        creds.access_token,
+        app_data_dir.join("onedrive_cache"),
+    ))
 }
 
 fn spawn_extraction_worker(
@@ -232,6 +301,77 @@ fn spawn_extraction_worker(
                             }
                             Err(err) => {
                                 warn!("IMAP connector load failed: {}", err);
+                                let _ = store.mark_document_failed(&doc.id, &err).await;
+                                processed += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    SourceKind::GoogleDrive => {
+                        let Some(ext_id) = doc.external_id.as_deref() else {
+                            let _ = store
+                                .mark_document_failed(&doc.id, "missing Google Drive file ID")
+                                .await;
+                            processed += 1;
+                            continue;
+                        };
+                        match load_gdrive_connector(&store, &app_data_dir, &doc.source_id).await {
+                            Ok(connector) => {
+                                match connector
+                                    .download_file_with_name(
+                                        ext_id,
+                                        &doc.name,
+                                        doc.mime_type.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(p) => (p, true),
+                                    Err(err) => {
+                                        warn!("Google Drive download failed for {}: {}", doc.name, err);
+                                        let _ = search_engine.index_document(&doc, "");
+                                        indexed_in_batch += 1;
+                                        let _ = store
+                                            .mark_document_failed(&doc.id, &err.to_string())
+                                            .await;
+                                        processed += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!("Google Drive connector load failed: {}", err);
+                                let _ = store.mark_document_failed(&doc.id, &err).await;
+                                processed += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    SourceKind::OneDrive => {
+                        let Some(ext_id) = doc.external_id.as_deref() else {
+                            let _ = store
+                                .mark_document_failed(&doc.id, "missing OneDrive item ID")
+                                .await;
+                            processed += 1;
+                            continue;
+                        };
+                        match load_onedrive_connector(&store, &app_data_dir, &doc.source_id).await {
+                            Ok(connector) => {
+                                match connector.download_file_with_name(ext_id, &doc.name).await {
+                                    Ok(p) => (p, true),
+                                    Err(err) => {
+                                        warn!("OneDrive download failed for {}: {}", doc.name, err);
+                                        let _ = search_engine.index_document(&doc, "");
+                                        indexed_in_batch += 1;
+                                        let _ = store
+                                            .mark_document_failed(&doc.id, &err.to_string())
+                                            .await;
+                                        processed += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!("OneDrive connector load failed: {}", err);
                                 let _ = store.mark_document_failed(&doc.id, &err).await;
                                 processed += 1;
                                 continue;
@@ -834,6 +974,248 @@ async fn connect_sftp_source(
         .ok_or_else(|| "SFTP source disappeared after insert".to_string())
 }
 
+async fn finalize_gdrive_source(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    creds: GoogleDriveCredentials,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let connector = GoogleDriveConnector::new(
+        creds.access_token.clone(),
+        state.app_data_dir.join("gdrive_cache"),
+    );
+
+    let account = connector
+        .verify_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let display_name = source_name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("Google Drive ({account})"));
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: display_name,
+        kind: SourceKind::GoogleDrive,
+        root_path: "GDrive:/".to_string(),
+        enabled: true,
+        last_synced_at: None,
+    };
+
+    state
+        .store
+        .upsert_source(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_credentials(&source.id, &creds_json)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, SourceKind::GoogleDrive, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
+        let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
+    }
+
+    info!(
+        "Connected Google Drive source '{}': {} folders, {} docs",
+        source.name, summary.folders_synced, summary.documents_added
+    );
+
+    state.extract_signal.notify_one();
+    let _ = app.emit("sync-updated", &source.id);
+
+    state
+        .store
+        .get_source(&source.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Google Drive source disappeared after insert".to_string())
+}
+
+async fn finalize_onedrive_source(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    creds: OneDriveCredentials,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let connector = OneDriveConnector::new(
+        creds.access_token.clone(),
+        state.app_data_dir.join("onedrive_cache"),
+    );
+
+    let account = connector
+        .verify_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let display_name = source_name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("OneDrive ({account})"));
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: display_name,
+        kind: SourceKind::OneDrive,
+        root_path: "OneDrive:/".to_string(),
+        enabled: true,
+        last_synced_at: None,
+    };
+
+    state
+        .store
+        .upsert_source(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_credentials(&source.id, &creds_json)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, SourceKind::OneDrive, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
+        let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
+    }
+
+    info!(
+        "Connected OneDrive source '{}': {} folders, {} docs",
+        source.name, summary.folders_synced, summary.documents_added
+    );
+
+    state.extract_signal.notify_one();
+    let _ = app.emit("sync-updated", &source.id);
+
+    state
+        .store
+        .get_source(&source.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "OneDrive source disappeared after insert".to_string())
+}
+
+#[tauri::command]
+async fn connect_gdrive_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: String,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let config = GoogleDriveOAuthConfig::new(client_id.trim(), client_secret.trim());
+    let csrf = Uuid::new_v4().to_string();
+    let auth_url = build_gdrive_authorize_url(&config, &csrf).map_err(|e| e.to_string())?;
+
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser for Google OAuth: {e}"))?;
+
+    let code = await_oauth_callback(GDRIVE_OAUTH_CALLBACK_PORT, &csrf, Duration::from_secs(180))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds = exchange_gdrive_code(&config, &code)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    finalize_gdrive_source(&app, &state, creds, source_name).await
+}
+
+#[tauri::command]
+async fn connect_gdrive_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    access_token: String,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let token = access_token.trim();
+    if token.is_empty() {
+        return Err("Google Drive access token cannot be empty".to_string());
+    }
+    finalize_gdrive_source(
+        &app,
+        &state,
+        GoogleDriveCredentials::from_access_token(token),
+        source_name,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn connect_onedrive_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: String,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let config = OneDriveOAuthConfig::new(client_id.trim(), client_secret.trim());
+    let csrf = Uuid::new_v4().to_string();
+    let auth_url = build_onedrive_authorize_url(&config, &csrf).map_err(|e| e.to_string())?;
+
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser for Microsoft OAuth: {e}"))?;
+
+    let code = await_oauth_callback(ONEDRIVE_OAUTH_CALLBACK_PORT, &csrf, Duration::from_secs(180))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds = exchange_onedrive_code(&config, &code)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    finalize_onedrive_source(&app, &state, creds, source_name).await
+}
+
+#[tauri::command]
+async fn connect_onedrive_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    access_token: String,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let token = access_token.trim();
+    if token.is_empty() {
+        return Err("OneDrive access token cannot be empty".to_string());
+    }
+    finalize_onedrive_source(
+        &app,
+        &state,
+        OneDriveCredentials::from_access_token(token),
+        source_name,
+    )
+    .await
+}
+
 #[tauri::command]
 async fn remove_source(
     app: AppHandle,
@@ -894,6 +1276,30 @@ async fn sync_source(
                 .full_scan(&source)
                 .await
                 .map_err(|e| e.to_string())?
+        }
+        SourceKind::GoogleDrive => {
+            let connector =
+                load_gdrive_connector(&state.store, &state.app_data_dir, &source.id).await?;
+            let scanned = connector
+                .full_scan(&source)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
+                let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
+            }
+            scanned
+        }
+        SourceKind::OneDrive => {
+            let connector =
+                load_onedrive_connector(&state.store, &state.app_data_dir, &source.id).await?;
+            let scanned = connector
+                .full_scan(&source)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
+                let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
+            }
+            scanned
         }
         SourceKind::Sftp => {
             let connector =
@@ -1175,6 +1581,10 @@ pub fn run() {
             add_local_source,
             connect_box_oauth,
             connect_box_token,
+            connect_gdrive_oauth,
+            connect_gdrive_token,
+            connect_onedrive_oauth,
+            connect_onedrive_token,
             connect_imap_source,
             connect_sftp_source,
             remove_source,

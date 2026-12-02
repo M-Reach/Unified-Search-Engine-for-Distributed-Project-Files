@@ -9,8 +9,12 @@ A cross-platform desktop application (**Tauri 2.0 + Rust + Svelte 5**) that crea
 - **Multi-Source Connectors (Trait-based Plugin System):**
   - **Local Filesystem (`local_fs`):** Recursive directory scanning (`walkdir`), MIME & metadata extraction, and live debounced file watching (`notify`).
   - **Box Cloud (`box_api`):** OAuth 2.0 browser flow with local loopback callback (`http://127.0.0.1:42813/callback`), quick Developer Token mode, paginated folder sync, on-demand file download for extraction, and periodic Box Events API delta polling.
+  - **Google Drive (`google_drive` — v0.2.0):** OAuth 2.0 loopback (`http://127.0.0.1:42814/callback`), Drive API v3 recursive scan, Google Docs/Sheets/Slides export to text/CSV, and Changes API delta sync.
+  - **OneDrive (`onedrive` — v0.2.0):** Microsoft Graph OAuth 2.0 loopback (`http://127.0.0.1:42815/callback`), Graph Delta API recursive & incremental sync, and on-demand file download.
   - **Email IMAP (`imap_mail` — Bonus):** TLS IMAP login, MIME parsing (`mail-parser`), indexing both email bodies (`.eml`) and PDF/Word/Excel attachments.
   - **NAS / SFTP (`sftp` — Bonus):** Pure-Rust async SSH/SFTP (`russh` + `russh-sftp`) recursive scanning and on-demand file download (auto-skipping Synology `@eaDir` / `#recycle`).
+- **OS Keyring Credential Security (v0.2.0):**
+  - All OAuth tokens and IMAP/SFTP credentials are stored in the native OS Keyring (**Windows Credential Manager**, **macOS Keychain**, or **Linux Secret Service** via `keyring`) rather than plaintext in SQLite, with automatic migration of legacy entries.
 - **Document Text Extraction (`extractous`):**
   - Extracts text and metadata from PDFs, Word (`.doc`/`.docx`), Excel (`.xls`/`.xlsx`), PowerPoint, Markdown, CSV, JSON, XML, `.ids`, `.ifc`, and source files on a non-blocking background worker pool.
   - Skips binary media/archives cleanly while still keeping them searchable by filename.

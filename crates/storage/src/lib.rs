@@ -1,8 +1,11 @@
+pub mod keyring_store;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use keyring_store::CredentialVault;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use unified_search_core::{
@@ -86,6 +89,7 @@ pub struct SyncSummary {
 #[derive(Clone)]
 pub struct MetadataStore {
     pool: SqlitePool,
+    use_os_keyring: bool,
 }
 
 impl MetadataStore {
@@ -106,7 +110,10 @@ impl MetadataStore {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            use_os_keyring: true,
+        };
         store.init_schema().await?;
         Ok(store)
     }
@@ -122,7 +129,10 @@ impl MetadataStore {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            use_os_keyring: false,
+        };
         store.init_schema().await?;
         Ok(store)
     }
@@ -181,6 +191,9 @@ impl MetadataStore {
     }
 
     pub async fn delete_source(&self, source_id: &str) -> Result<()> {
+        if self.use_os_keyring {
+            let _ = CredentialVault::delete(source_id);
+        }
         sqlx::query("DELETE FROM sources WHERE id = ?1")
             .bind(source_id)
             .execute(&self.pool)
@@ -754,6 +767,16 @@ impl MetadataStore {
     }
 
     pub async fn save_credentials(&self, source_id: &str, credentials_json: &str) -> Result<()> {
+        if self.use_os_keyring {
+            CredentialVault::save(source_id, credentials_json)?;
+            // Remove any legacy plaintext copy from SQLite once safely stored in OS Keyring
+            let _ = sqlx::query("DELETE FROM source_credentials WHERE source_id = ?1")
+                .bind(source_id)
+                .execute(&self.pool)
+                .await;
+            return Ok(());
+        }
+
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             r#"
@@ -774,6 +797,31 @@ impl MetadataStore {
     }
 
     pub async fn get_credentials(&self, source_id: &str) -> Result<Option<String>> {
+        if self.use_os_keyring {
+            if let Ok(Some(secret)) = CredentialVault::load(source_id) {
+                return Ok(Some(secret));
+            }
+            // Transparently migrate any legacy plaintext credential from SQLite -> OS Keyring
+            let legacy: Option<String> = sqlx::query_scalar(
+                "SELECT credentials_json FROM source_credentials WHERE source_id = ?1",
+            )
+            .bind(source_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+            if let Some(secret) = legacy {
+                if CredentialVault::save(source_id, &secret).is_ok() {
+                    let _ = sqlx::query("DELETE FROM source_credentials WHERE source_id = ?1")
+                        .bind(source_id)
+                        .execute(&self.pool)
+                        .await;
+                }
+                return Ok(Some(secret));
+            }
+            return Ok(None);
+        }
+
         let val: Option<String> = sqlx::query_scalar(
             "SELECT credentials_json FROM source_credentials WHERE source_id = ?1",
         )
