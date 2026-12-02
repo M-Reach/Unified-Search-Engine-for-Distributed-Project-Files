@@ -101,7 +101,7 @@ impl TextExtractor for ExtractousExtractor {
                 ))
             })?;
             let truncated: String = text.chars().take(self.max_chars.max(0) as usize).collect();
-            (truncated, HashMap::new())
+            (truncated, HashMap::<String, Vec<String>>::new())
         };
 
         let detected_mime = metadata
