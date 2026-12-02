@@ -1,8 +1,10 @@
-//! Document text extraction pipeline powered by Extractous.
+//! Document text extraction pipeline powered by Extractous (desktop)
+//! with pure-Rust plain-text fallback on mobile (iOS / Android) targets.
 
 use std::collections::HashMap;
 use std::path::Path;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use extractous::Extractor;
 use tracing::debug;
 use unified_search_core::{CoreError, Result};
@@ -80,13 +82,27 @@ impl TextExtractor for ExtractousExtractor {
         }
 
         let path_str = path.to_string_lossy().to_string();
-        let extractor = Extractor::new().set_extract_string_max_length(self.max_chars);
-
         debug!("extracting text from {}", path_str);
 
-        let (raw_text, metadata) = extractor
-            .extract_file_to_string(&path_str)
-            .map_err(|e| CoreError::Extraction(format!("extractous failed on {path_str}: {e}")))?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let (raw_text, metadata) = {
+            let extractor = Extractor::new().set_extract_string_max_length(self.max_chars);
+            extractor
+                .extract_file_to_string(&path_str)
+                .map_err(|e| CoreError::Extraction(format!("extractous failed on {path_str}: {e}")))?
+        };
+
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let (raw_text, metadata) = {
+            let bytes = std::fs::read(path)?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                CoreError::Extraction(format!(
+                    "binary document extraction requires desktop host: {path_str}"
+                ))
+            })?;
+            let truncated: String = text.chars().take(self.max_chars.max(0) as usize).collect();
+            (truncated, HashMap::new())
+        };
 
         let detected_mime = metadata
             .get("Content-Type")

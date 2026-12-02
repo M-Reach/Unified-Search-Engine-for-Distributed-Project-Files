@@ -4,8 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-extractous.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 unified-search-core.workspace = true
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+extractous.workspace = true

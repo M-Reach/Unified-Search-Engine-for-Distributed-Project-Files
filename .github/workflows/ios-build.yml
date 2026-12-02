@@ -1,0 +1,72 @@
+name: Native iOS Build (Tauri 2)
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  ios-build:
+    name: Build Native iOS App (macOS + Xcode)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-ios-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install frontend dependencies & build bundle
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm build
+
+      - name: Verify Rust crates compile for iOS Simulator target
+        run: cargo check --target aarch64-apple-ios-sim --manifest-path src-tauri/Cargo.toml
+
+      - name: Initialize Tauri 2 iOS Xcode project
+        run: pnpm tauri ios init --ci
+
+      - name: Build unsigned iOS Simulator app (.app)
+        run: |
+          xcodebuild \
+            -project src-tauri/gen/apple/unified-search-engine.xcodeproj \
+            -scheme unified-search-engine_iOS \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Upload iOS Simulator .app artifact
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: UnifiedSearchEngine-iOS-Simulator-App
+          path: src-tauri/gen/apple/build/**/*.app
+          retention-days: 14

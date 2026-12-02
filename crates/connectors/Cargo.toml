@@ -10,8 +10,6 @@ imap.workspace = true
 mail-parser.workspace = true
 mime_guess.workspace = true
 native-tls.workspace = true
-notify.workspace = true
-notify-debouncer-mini.workspace = true
 reqwest.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
@@ -23,3 +21,7 @@ unified-search-core.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+notify.workspace = true
+notify-debouncer-mini.workspace = true

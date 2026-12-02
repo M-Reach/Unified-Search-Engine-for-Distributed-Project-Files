@@ -7300,7 +7300,7 @@ checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unified-search-connectors"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7325,7 +7325,7 @@ dependencies = [
 
 [[package]]
 name = "unified-search-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7337,7 +7337,7 @@ dependencies = [
 
 [[package]]
 name = "unified-search-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "qrcode",
@@ -7360,7 +7360,7 @@ dependencies = [
 
 [[package]]
 name = "unified-search-extractor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "extractous",
  "thiserror 2.0.21",
@@ -7371,7 +7371,7 @@ dependencies = [
 
 [[package]]
 name = "unified-search-index"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "tantivy",
@@ -7382,7 +7382,7 @@ dependencies = [
 
 [[package]]
 name = "unified-search-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "keyring",

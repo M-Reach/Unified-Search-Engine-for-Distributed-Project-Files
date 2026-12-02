@@ -1,12 +1,17 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use notify::RecursiveMode;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use notify_debouncer_mini::new_debouncer;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tracing::debug;
+use tracing::warn;
 use unified_search_core::{
     ChangeEvent, ChangeKind, Connector, ConnectorCapabilities, CoreError, RemoteItem, Result,
     SourceInfo, SourceKind,
@@ -49,6 +54,7 @@ fn should_skip_entry(entry: &DirEntry) -> bool {
     false
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn should_skip_path(path: &Path, root: &Path) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
     for component in rel.components() {
@@ -181,7 +187,15 @@ impl Connector for LocalFsConnector {
         source: &SourceInfo,
         tx: mpsc::Sender<ChangeEvent>,
     ) -> Result<()> {
-        let root = PathBuf::from(&source.root_path);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = (source, tx);
+            return Ok(());
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let root = PathBuf::from(&source.root_path);
         if !root.exists() {
             return Err(CoreError::NotFound(format!(
                 "watch directory does not exist: {}",
@@ -254,9 +268,10 @@ impl Connector for LocalFsConnector {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        });
+            });
 
-        Ok(())
+            Ok(())
+        }
     }
 
     async fn fetch_local_file(&self, _source: &SourceInfo, external_id: &str) -> Result<PathBuf> {
