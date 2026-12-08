@@ -1,6 +1,6 @@
 # Unified Search Engine for Distributed Project Files
 
-A cross-platform desktop application (**Tauri 2.0 + Rust + Svelte 5**) that creates a unified, searchable full-text index across distributed AEC-O project file sources (**Local Filesystem** and **Box Cloud**), inspired by SpaceDrive's Virtual Distributed Filesystem.
+A cross-platform desktop & mobile-ready application (**Tauri 2.0 + Rust + Svelte 5**) that creates a unified, searchable full-text & semantic index across distributed AEC-O project file sources (**Local Filesystem**, **Box Cloud**, **Google Drive**, **OneDrive**, **Email IMAP**, and **NAS/SFTP**), inspired by SpaceDrive's Virtual Distributed Filesystem.
 
 ---
 
@@ -35,22 +35,22 @@ A cross-platform desktop application (**Tauri 2.0 + Rust + Svelte 5**) that crea
 ```mermaid
 flowchart TB
     UI["Desktop UI (Tauri 2.0 + Svelte 5 + Tailwind)"]
-    IPC["Tauri IPC Commands & Live Events (src-tauri)"]
+    PWA["LAN Companion PWA (Axum + QR Pairing)"]
+    IPC["Tauri Host: Commands, State & Workers (src-tauri)"]
     Core["crates/core (Models + Connector Trait)"]
-    Local["LocalFsConnector (walkdir + notify)"]
-    Box["BoxConnector (OAuth 2.0 + REST + Events)"]
-    Ext["crates/extractor (Extractous)"]
-    Search["crates/search (Tantivy Full-Text + Fuzzy)"]
-    DB["crates/storage (SQLite WAL Metadata & Credentials)"]
+    Conn["crates/connectors (LocalFs, Box, GDrive, OneDrive, IMAP, SFTP)"]
+    Ext["crates/extractor (Extractous + Mobile Fallback)"]
+    Search["crates/search (Tantivy BM25 + Fuzzy + Semantic Vectors)"]
+    DB["crates/storage (SQLite WAL + OS Keyring Vault)"]
 
     UI <--> IPC
-    IPC --> Local
-    IPC --> Box
+    PWA <--> Search
+    PWA <--> DB
+    IPC --> Conn
     IPC --> Ext
     IPC --> Search
     IPC --> DB
-    Local -.-> Core
-    Box -.-> Core
+    Conn -.-> Core
     Ext --> Search
     Ext --> DB
 ```
@@ -59,13 +59,14 @@ flowchart TB
 
 | Path | Role |
 | --- | --- |
-| `src/` | Svelte 5 + TypeScript + Tailwind CSS frontend (`App.svelte`, `lib/FolderTree.svelte`, `lib/types.ts`) |
-| `src-tauri/` | Tauri 2.0 app host, IPC commands, background extraction/indexing worker, live watchers, Box delta poller, and E2E test |
+| `src/` | Svelte 5 + TypeScript + Tailwind CSS frontend (`App.svelte`, `lib/api.ts`, `lib/format.ts`, `lib/components/`, `lib/components/modals/`) |
+| `src-tauri/` | Tauri 2.0 host split into `state.rs`, `workers.rs`, `companion.rs`, `commands/` (`sources`, `search`, `companion`), and E2E test (`tests/e2e_pipeline.rs`) |
 | `crates/core/` | Shared domain models (`SourceInfo`, `FolderRecord`, `DocumentRecord`, `SearchQuery`, `SearchHit`) and the `Connector` trait |
-| `crates/storage/` | Embedded SQLite (`sqlx`, WAL mode) for sources, folder trees, document metadata, text previews, sync cursors, and credentials |
-| `crates/connectors/` | `LocalFsConnector` (scanner + `notify` watcher) and `BoxConnector` (OAuth 2.0 + Box REST & Events API) |
-| `crates/extractor/` | `ExtractousExtractor` wrapper for PDF/Office/text extraction and preview generation |
-| `crates/search/` | `TantivySearchEngine` schema, incremental indexing, fuzzy query builder, faceted filters, and snippet highlighting |
+| `crates/storage/` | Embedded SQLite (`sqlx`, WAL mode) split into `schema.rs`, `sources.rs`, `sync.rs`, `documents.rs`, `embeddings.rs`, and OS Keyring (`keyring_store.rs`) |
+| `crates/connectors/` | Source connectors: `local_fs`, `box_api`, `google_drive`, `onedrive`, `imap_mail`, and `sftp` |
+| `crates/extractor/` | `ExtractousExtractor` wrapper for PDF/Office/text extraction (with pure-Rust mobile fallback) and preview generation |
+| `crates/search/` | `TantivySearchEngine` (BM25 + fuzzy + facets + snippets) and `semantic.rs` (384-dim embeddings + Reciprocal Rank Fusion) |
+| `docs/` | Course & project specification documents |
 
 ---
 

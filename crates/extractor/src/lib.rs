@@ -168,6 +168,7 @@ mod tests {
         let pdf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
+            .join("docs")
             .join("2_SL2026_Description_Unified-Search-Engine.pdf");
 
         assert!(pdf_path.exists(), "expected workspace PDF at {:?}", pdf_path);

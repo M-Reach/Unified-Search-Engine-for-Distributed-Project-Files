@@ -2,6 +2,7 @@
 name = "unified-search-engine"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Unified Search Engine for Distributed Project Files"
 
 [lib]

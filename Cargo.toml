@@ -13,6 +13,7 @@ members = [
 version = "0.4.0"
 edition = "2021"
 authors = ["Software Lab 2026"]
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"

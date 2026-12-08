@@ -24,6 +24,7 @@ async fn end_to_end_scan_extract_index_and_fuzzy_search() {
 
     let workspace_pdf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
+        .join("docs")
         .join("2_SL2026_Description_Unified-Search-Engine.pdf");
     fs::copy(&workspace_pdf, specs_dir.join("Project_Brief.pdf")).unwrap();
 
