@@ -66,7 +66,7 @@ flowchart TB
 | `crates/connectors/` | Source connectors: `local_fs`, `box_api`, `google_drive`, `onedrive`, `imap_mail`, and `sftp` |
 | `crates/extractor/` | `ExtractousExtractor` wrapper for PDF/Office/text extraction (with pure-Rust mobile fallback) and preview generation |
 | `crates/search/` | `TantivySearchEngine` (BM25 + fuzzy + facets + snippets) and `semantic.rs` (384-dim embeddings + Reciprocal Rank Fusion) |
-| `docs/` | Course & project specification documents |
+| `docs/` | Project specification and reference documents |
 
 ---
 
@@ -117,5 +117,5 @@ Click **+ Box** in the Sources sidebar and choose either method:
 
 ---
 
-## Course Context
-Built for **Software Lab 2026**, Chair of Computing in Civil and Building Engineering (CCBE), Technical University of Munich (TUM).
+## License
+Licensed under the [MIT License](LICENSE).
