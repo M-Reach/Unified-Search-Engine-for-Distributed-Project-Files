@@ -9,6 +9,38 @@ use unified_search_extractor::{make_preview, ExtractousExtractor, TextExtractor}
 use unified_search_index::TantivySearchEngine;
 use unified_search_storage::MetadataStore;
 
+fn build_minimal_pdf(text: &str) -> Vec<u8> {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+    let objs = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+        format!("4 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n", stream.len()),
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+    ];
+
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objs.len());
+    for obj in &objs {
+        offsets.push(pdf.len());
+        pdf.push_str(obj);
+    }
+    let xref_pos = pdf.len();
+    pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1));
+    for off in offsets {
+        pdf.push_str(&format!("{off:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+        objs.len() + 1
+    ));
+    pdf.into_bytes()
+}
+
 #[tokio::test]
 async fn end_to_end_scan_extract_index_and_fuzzy_search() {
     // 1. Prepare a temporary project directory with nested folders, real PDF, Markdown, and a binary PNG
@@ -22,11 +54,11 @@ async fn end_to_end_scan_extract_index_and_fuzzy_search() {
     fs::create_dir_all(&specs_dir).unwrap();
     fs::create_dir_all(&media_dir).unwrap();
 
-    let workspace_pdf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("docs")
-        .join("2_SL2026_Description_Unified-Search-Engine.pdf");
-    fs::copy(&workspace_pdf, specs_dir.join("Project_Brief.pdf")).unwrap();
+    fs::write(
+        specs_dir.join("Project_Brief.pdf"),
+        build_minimal_pdf("Unified Search Engine powered by Tantivy full-text indexing"),
+    )
+    .unwrap();
 
     fs::write(
         specs_dir.join("Meeting_Minutes.md"),

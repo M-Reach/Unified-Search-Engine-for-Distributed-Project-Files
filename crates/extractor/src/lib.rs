@@ -151,7 +151,6 @@ pub fn make_preview(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn filters_supported_extensions() {
@@ -163,18 +162,49 @@ mod tests {
         assert!(!ExtractousExtractor::is_supported_extension(None));
     }
 
-    #[test]
-    fn extracts_text_from_workspace_pdf() {
-        let pdf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("docs")
-            .join("2_SL2026_Description_Unified-Search-Engine.pdf");
+    fn build_minimal_pdf(text: &str) -> Vec<u8> {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!("4 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n", stream.len()),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
 
-        assert!(pdf_path.exists(), "expected workspace PDF at {:?}", pdf_path);
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objs.len());
+        for obj in &objs {
+            offsets.push(pdf.len());
+            pdf.push_str(obj);
+        }
+        let xref_pos = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1));
+        for off in offsets {
+            pdf.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objs.len() + 1
+        ));
+        pdf.into_bytes()
+    }
+
+    #[test]
+    fn extracts_text_from_pdf() {
+        let pdf_path = std::env::temp_dir().join(format!(
+            "unified_search_extractor_test_{}.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&pdf_path, build_minimal_pdf("Unified Search Engine")).unwrap();
 
         let extractor = ExtractousExtractor::new();
         let extracted = extractor.extract_file(&pdf_path).unwrap();
+        let _ = std::fs::remove_file(&pdf_path);
         assert!(
             extracted.text.contains("Unified Search Engine"),
             "extracted PDF text did not contain expected title: {:?}",
