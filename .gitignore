@@ -23,3 +23,6 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 !.vscode/settings.json
+
+# Local reference documents
+docs/2_SL2026_Description_Unified-Search-Engine.pdf
