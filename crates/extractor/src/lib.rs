@@ -211,4 +211,52 @@ mod tests {
             &extracted.text[..extracted.text.len().min(300)]
         );
     }
+
+    #[test]
+    fn extracts_text_from_structured_and_bim_text_formats() {
+        let dir = std::env::temp_dir().join(format!(
+            "unified_search_extractor_formats_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases = [
+            (
+                "config.json",
+                r#"{"project": "BridgeRetrofit", "load_class": "LM1"}"#,
+                "BridgeRetrofit",
+            ),
+            (
+                "manifest.xml",
+                r#"<?xml version="1.0"?><project><title>TowerStructuralSpec</title></project>"#,
+                "TowerStructuralSpec",
+            ),
+            (
+                "requirements.ids",
+                r#"<?xml version="1.0"?><ids><info><title>FireSafetyDoorCheck</title></info></ids>"#,
+                "FireSafetyDoorCheck",
+            ),
+            (
+                "model.ifc",
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('BridgeDeckGirder'),'2;1');\nENDSEC;\nEND-ISO-10303-21;\n",
+                "BridgeDeckGirder",
+            ),
+        ];
+
+        let extractor = ExtractousExtractor::new();
+        for (filename, content, expected) in cases {
+            let file_path = dir.join(filename);
+            std::fs::write(&file_path, content).unwrap();
+            assert!(extractor.is_supported(&file_path), "should support {filename}");
+            let extracted = extractor.extract_file(&file_path).unwrap();
+            assert!(
+                extracted.text.contains(expected),
+                "extracted text for {filename} did not contain {expected:?}: {:?}",
+                extracted.text
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

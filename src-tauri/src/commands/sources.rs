@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use tracing::info;
@@ -22,6 +23,70 @@ use crate::state::{
 };
 use crate::workers::start_source_watcher;
 
+async fn register_and_sync_source<C: Connector, T: Serialize>(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    connector: &C,
+    source: SourceInfo,
+    creds: &T,
+    init_delta_cursor: bool,
+) -> Result<SourceInfo, String> {
+    state
+        .store
+        .upsert_source(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let creds_json = serde_json::to_string(creds).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_credentials(&source.id, &creds_json)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = connector
+        .full_scan(&source)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let summary = state
+        .store
+        .sync_source_items(&source.id, source.kind, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if init_delta_cursor {
+        if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
+            let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
+        }
+    }
+
+    info!(
+        "Connected {} source '{}': {} folders, {} docs",
+        source.kind.as_str(),
+        source.name,
+        summary.folders_synced,
+        summary.documents_added
+    );
+
+    state.extract_signal.notify_one();
+    let _ = app.emit("sync-updated", &source.id);
+
+    state
+        .store
+        .get_source(&source.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{} source disappeared after insert", source.kind.as_str()))
+}
+
+fn resolve_display_name(source_name: Option<String>, fallback: String) -> String {
+    source_name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(fallback)
+}
+
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceInfo>, String> {
     state.store.list_sources().await.map_err(|e| e.to_string())
@@ -40,18 +105,14 @@ pub async fn add_local_source(
     }
 
     let normalized_root = root_path.replace('\\', "/");
-    let display_name = name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| {
-            path.file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| normalized_root.clone())
-        });
+    let default_name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| normalized_root.clone());
 
     let source = SourceInfo {
         id: Uuid::new_v4().to_string(),
-        name: display_name,
+        name: resolve_display_name(name, default_name),
         kind: SourceKind::LocalFs,
         root_path: normalized_root,
         enabled: true,
@@ -112,69 +173,72 @@ async fn finalize_box_source(
         creds.access_token.clone(),
         state.app_data_dir.join("box_cache"),
     );
-
     let account_name = connector
         .verify_connection()
         .await
         .map_err(|e| e.to_string())?;
 
-    let display_name = source_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| format!("Box ({account_name})"));
-
     let source = SourceInfo {
         id: Uuid::new_v4().to_string(),
-        name: display_name,
+        name: resolve_display_name(source_name, format!("Box ({account_name})")),
         kind: SourceKind::Box,
         root_path: "0".to_string(),
         enabled: true,
         last_synced_at: None,
     };
+    register_and_sync_source(app, state, &connector, source, &creds, true).await
+}
 
-    state
-        .store
-        .upsert_source(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_credentials(&source.id, &creds_json)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let items = connector
-        .full_scan(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let summary = state
-        .store
-        .sync_source_items(&source.id, SourceKind::Box, &items)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Initialize Events API stream_position cursor for incremental change detection
-    if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
-        let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
-    }
-
-    info!(
-        "Connected Box source '{}': {} folders, {} docs",
-        source.name, summary.folders_synced, summary.documents_added
+async fn finalize_gdrive_source(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    creds: GoogleDriveCredentials,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let connector = GoogleDriveConnector::new(
+        creds.access_token.clone(),
+        state.app_data_dir.join("gdrive_cache"),
     );
-
-    state.extract_signal.notify_one();
-    let _ = app.emit("sync-updated", &source.id);
-
-    state
-        .store
-        .get_source(&source.id)
+    let account = connector
+        .verify_connection()
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Box source disappeared after insert".to_string())
+        .map_err(|e| e.to_string())?;
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: resolve_display_name(source_name, format!("Google Drive ({account})")),
+        kind: SourceKind::GoogleDrive,
+        root_path: "GDrive:/".to_string(),
+        enabled: true,
+        last_synced_at: None,
+    };
+    register_and_sync_source(app, state, &connector, source, &creds, true).await
+}
+
+async fn finalize_onedrive_source(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    creds: OneDriveCredentials,
+    source_name: Option<String>,
+) -> Result<SourceInfo, String> {
+    let connector = OneDriveConnector::new(
+        creds.access_token.clone(),
+        state.app_data_dir.join("onedrive_cache"),
+    );
+    let account = connector
+        .verify_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let source = SourceInfo {
+        id: Uuid::new_v4().to_string(),
+        name: resolve_display_name(source_name, format!("OneDrive ({account})")),
+        kind: SourceKind::OneDrive,
+        root_path: "OneDrive:/".to_string(),
+        enabled: true,
+        last_synced_at: None,
+    };
+    register_and_sync_source(app, state, &connector, source, &creds, true).await
 }
 
 #[tauri::command]
@@ -224,6 +288,7 @@ pub async fn connect_box_token(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_imap_source(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -261,61 +326,19 @@ pub async fn connect_imap_source(
         .await
         .map_err(|e| e.to_string())?;
 
-    let display_name = source_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| format!("Email ({username})"));
-
     let source = SourceInfo {
         id: Uuid::new_v4().to_string(),
-        name: display_name,
+        name: resolve_display_name(source_name, format!("Email ({username})")),
         kind: SourceKind::Imap,
         root_path: format!("{host}:{}/{mbox}", creds.port),
         enabled: true,
         last_synced_at: None,
     };
-
-    state
-        .store
-        .upsert_source(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_credentials(&source.id, &creds_json)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let items = connector
-        .full_scan(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let summary = state
-        .store
-        .sync_source_items(&source.id, SourceKind::Imap, &items)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    info!(
-        "Connected IMAP source '{}' ({}): {} folders, {} items",
-        source.name, source.root_path, summary.folders_synced, summary.documents_added
-    );
-
-    state.extract_signal.notify_one();
-    let _ = app.emit("sync-updated", &source.id);
-
-    state
-        .store
-        .get_source(&source.id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "IMAP source disappeared after insert".to_string())
+    register_and_sync_source(&app, &state, &connector, source, &creds, false).await
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_sftp_source(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -337,13 +360,7 @@ pub async fn connect_sftp_source(
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "/".to_string());
 
-    let creds = SftpCredentials::new(
-        host.clone(),
-        port.unwrap_or(22),
-        username,
-        password,
-        rpath,
-    );
+    let creds = SftpCredentials::new(host.clone(), port.unwrap_or(22), username, password, rpath);
 
     let connector = SftpConnector::new(creds.clone(), state.app_data_dir.join("sftp_cache"));
     connector
@@ -351,206 +368,15 @@ pub async fn connect_sftp_source(
         .await
         .map_err(|e| e.to_string())?;
 
-    let display_name = source_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| format!("NAS ({host})"));
-
     let source = SourceInfo {
         id: Uuid::new_v4().to_string(),
-        name: display_name,
+        name: resolve_display_name(source_name, format!("NAS ({host})")),
         kind: SourceKind::Sftp,
         root_path: format!("{}:{}{}", creds.host, creds.port, creds.remote_path),
         enabled: true,
         last_synced_at: None,
     };
-
-    state
-        .store
-        .upsert_source(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_credentials(&source.id, &creds_json)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let items = connector
-        .full_scan(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let summary = state
-        .store
-        .sync_source_items(&source.id, SourceKind::Sftp, &items)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    info!(
-        "Connected SFTP source '{}' ({}): {} folders, {} docs",
-        source.name, source.root_path, summary.folders_synced, summary.documents_added
-    );
-
-    state.extract_signal.notify_one();
-    let _ = app.emit("sync-updated", &source.id);
-
-    state
-        .store
-        .get_source(&source.id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "SFTP source disappeared after insert".to_string())
-}
-
-async fn finalize_gdrive_source(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    creds: GoogleDriveCredentials,
-    source_name: Option<String>,
-) -> Result<SourceInfo, String> {
-    let connector = GoogleDriveConnector::new(
-        creds.access_token.clone(),
-        state.app_data_dir.join("gdrive_cache"),
-    );
-
-    let account = connector
-        .verify_connection()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let display_name = source_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| format!("Google Drive ({account})"));
-
-    let source = SourceInfo {
-        id: Uuid::new_v4().to_string(),
-        name: display_name,
-        kind: SourceKind::GoogleDrive,
-        root_path: "GDrive:/".to_string(),
-        enabled: true,
-        last_synced_at: None,
-    };
-
-    state
-        .store
-        .upsert_source(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_credentials(&source.id, &creds_json)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let items = connector
-        .full_scan(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let summary = state
-        .store
-        .sync_source_items(&source.id, SourceKind::GoogleDrive, &items)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
-        let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
-    }
-
-    info!(
-        "Connected Google Drive source '{}': {} folders, {} docs",
-        source.name, summary.folders_synced, summary.documents_added
-    );
-
-    state.extract_signal.notify_one();
-    let _ = app.emit("sync-updated", &source.id);
-
-    state
-        .store
-        .get_source(&source.id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Google Drive source disappeared after insert".to_string())
-}
-
-async fn finalize_onedrive_source(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    creds: OneDriveCredentials,
-    source_name: Option<String>,
-) -> Result<SourceInfo, String> {
-    let connector = OneDriveConnector::new(
-        creds.access_token.clone(),
-        state.app_data_dir.join("onedrive_cache"),
-    );
-
-    let account = connector
-        .verify_connection()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let display_name = source_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| format!("OneDrive ({account})"));
-
-    let source = SourceInfo {
-        id: Uuid::new_v4().to_string(),
-        name: display_name,
-        kind: SourceKind::OneDrive,
-        root_path: "OneDrive:/".to_string(),
-        enabled: true,
-        last_synced_at: None,
-    };
-
-    state
-        .store
-        .upsert_source(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let creds_json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_credentials(&source.id, &creds_json)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let items = connector
-        .full_scan(&source)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let summary = state
-        .store
-        .sync_source_items(&source.id, SourceKind::OneDrive, &items)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
-        let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
-    }
-
-    info!(
-        "Connected OneDrive source '{}': {} folders, {} docs",
-        source.name, summary.folders_synced, summary.documents_added
-    );
-
-    state.extract_signal.notify_one();
-    let _ = app.emit("sync-updated", &source.id);
-
-    state
-        .store
-        .get_source(&source.id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "OneDrive source disappeared after insert".to_string())
+    register_and_sync_source(&app, &state, &connector, source, &creds, false).await
 }
 
 #[tauri::command]
@@ -616,9 +442,13 @@ pub async fn connect_onedrive_oauth(
         .open_url(&auth_url, None::<&str>)
         .map_err(|e| format!("Failed to open browser for Microsoft OAuth: {e}"))?;
 
-    let code = await_oauth_callback(ONEDRIVE_OAUTH_CALLBACK_PORT, &csrf, Duration::from_secs(180))
-        .await
-        .map_err(|e| e.to_string())?;
+    let code = await_oauth_callback(
+        ONEDRIVE_OAUTH_CALLBACK_PORT,
+        &csrf,
+        Duration::from_secs(180),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let creds = exchange_onedrive_code(&config, &code)
         .await

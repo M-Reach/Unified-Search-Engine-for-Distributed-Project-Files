@@ -213,7 +213,7 @@ impl MetadataStore {
             .into_iter()
             .filter(|(path, _)| !seen_folder_paths.contains(path))
             .collect();
-        stale_folders.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        stale_folders.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         for (_, stale_id) in stale_folders {
             sqlx::query("DELETE FROM folders WHERE id = ?1")
                 .bind(&stale_id)

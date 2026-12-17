@@ -17,7 +17,7 @@ use unified_search_index::{LocalSemanticEmbedder, TantivySearchEngine};
 use unified_search_storage::MetadataStore;
 
 pub use state::{AppState, SyncResultDto};
-use workers::{spawn_box_delta_poller, spawn_extraction_worker, start_source_watcher};
+use workers::{spawn_cloud_delta_poller, spawn_extraction_worker, start_source_watcher};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -74,8 +74,8 @@ pub fn run() {
             );
             extract_signal.notify_one();
 
-            // Start periodic Box Events API delta-sync poller
-            spawn_box_delta_poller(
+            // Start periodic cloud delta-sync poller (Box, Google Drive, OneDrive)
+            spawn_cloud_delta_poller(
                 app.handle().clone(),
                 store.clone(),
                 extract_signal.clone(),

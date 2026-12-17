@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::warn;
 use unified_search_connectors::{Connector, LocalFsConnector};
-use unified_search_core::{IndexStatus, SourceInfo, SourceKind};
+use unified_search_core::{DocumentRecord, IndexStatus, SourceInfo, SourceKind};
 use unified_search_extractor::{make_preview, ExtractousExtractor, TextExtractor};
 use unified_search_index::{
     encode_vector, LocalSemanticEmbedder, TantivySearchEngine, EMBEDDING_DIM,
@@ -21,6 +21,117 @@ use crate::state::{
 };
 
 const PREVIEW_MAX_CHARS: usize = 4_000;
+
+enum ResolvePathOutcome {
+    Ready {
+        path: PathBuf,
+        cleanup_temp: bool,
+    },
+    Failed {
+        error: String,
+        index_metadata_fallback: bool,
+    },
+}
+
+async fn resolve_document_path(
+    store: &MetadataStore,
+    app_data_dir: &Path,
+    doc: &DocumentRecord,
+) -> ResolvePathOutcome {
+    if doc.source_kind == SourceKind::LocalFs {
+        return ResolvePathOutcome::Ready {
+            path: PathBuf::from(&doc.path),
+            cleanup_temp: false,
+        };
+    }
+
+    let Some(ext_id) = doc.external_id.as_deref() else {
+        return ResolvePathOutcome::Failed {
+            error: format!("missing {} external ID", doc.source_kind.as_str()),
+            index_metadata_fallback: false,
+        };
+    };
+
+    let download_result = match doc.source_kind {
+        SourceKind::Box => match load_box_connector(store, app_data_dir, &doc.source_id).await {
+            Ok(c) => c.download_file_with_name(ext_id, &doc.name).await,
+            Err(err) => {
+                warn!("Box connector load failed: {}", err);
+                return ResolvePathOutcome::Failed {
+                    error: err,
+                    index_metadata_fallback: false,
+                };
+            }
+        },
+        SourceKind::Imap => match load_imap_connector(store, app_data_dir, &doc.source_id).await {
+            Ok(c) => c.download_item_to_cache(ext_id, &doc.name).await,
+            Err(err) => {
+                warn!("IMAP connector load failed: {}", err);
+                return ResolvePathOutcome::Failed {
+                    error: err,
+                    index_metadata_fallback: false,
+                };
+            }
+        },
+        SourceKind::GoogleDrive => {
+            match load_gdrive_connector(store, app_data_dir, &doc.source_id).await {
+                Ok(c) => {
+                    c.download_file_with_name(ext_id, &doc.name, doc.mime_type.as_deref())
+                        .await
+                }
+                Err(err) => {
+                    warn!("Google Drive connector load failed: {}", err);
+                    return ResolvePathOutcome::Failed {
+                        error: err,
+                        index_metadata_fallback: false,
+                    };
+                }
+            }
+        }
+        SourceKind::OneDrive => {
+            match load_onedrive_connector(store, app_data_dir, &doc.source_id).await {
+                Ok(c) => c.download_file_with_name(ext_id, &doc.name).await,
+                Err(err) => {
+                    warn!("OneDrive connector load failed: {}", err);
+                    return ResolvePathOutcome::Failed {
+                        error: err,
+                        index_metadata_fallback: false,
+                    };
+                }
+            }
+        }
+        SourceKind::Sftp => match load_sftp_connector(store, app_data_dir, &doc.source_id).await {
+            Ok(c) => c.download_file_with_name(ext_id, &doc.name).await,
+            Err(err) => {
+                warn!("SFTP connector load failed: {}", err);
+                return ResolvePathOutcome::Failed {
+                    error: err,
+                    index_metadata_fallback: false,
+                };
+            }
+        },
+        SourceKind::LocalFs => unreachable!(),
+    };
+
+    match download_result {
+        Ok(path) => ResolvePathOutcome::Ready {
+            path,
+            cleanup_temp: true,
+        },
+        Err(err) => {
+            warn!(
+                "{} download failed for {}: {}",
+                doc.source_kind.as_str(),
+                doc.name,
+                err
+            );
+            ResolvePathOutcome::Failed {
+                error: err.to_string(),
+                index_metadata_fallback: true,
+            }
+        }
+    }
+}
 
 pub(crate) fn spawn_extraction_worker(
     app: AppHandle,
@@ -75,183 +186,22 @@ pub(crate) fn spawn_extraction_worker(
                     continue;
                 }
 
-                // Resolve a local file path (direct for LocalFs, temp download for remote sources)
-                let (local_path, cleanup_temp) = match doc.source_kind {
-                    SourceKind::LocalFs => (PathBuf::from(&doc.path), false),
-                    SourceKind::Box => {
-                        let Some(ext_id) = doc.external_id.as_deref() else {
-                            let _ = store
-                                .mark_document_failed(&doc.id, "missing Box file ID")
-                                .await;
+                let (local_path, cleanup_temp) =
+                    match resolve_document_path(&store, &app_data_dir, &doc).await {
+                        ResolvePathOutcome::Ready { path, cleanup_temp } => (path, cleanup_temp),
+                        ResolvePathOutcome::Failed {
+                            error,
+                            index_metadata_fallback,
+                        } => {
+                            if index_metadata_fallback {
+                                let _ = search_engine.index_document(&doc, "");
+                                indexed_in_batch += 1;
+                            }
+                            let _ = store.mark_document_failed(&doc.id, &error).await;
                             processed += 1;
                             continue;
-                        };
-                        match load_box_connector(&store, &app_data_dir, &doc.source_id).await {
-                            Ok(connector) => {
-                                match connector.download_file_with_name(ext_id, &doc.name).await {
-                                    Ok(p) => (p, true),
-                                    Err(err) => {
-                                        warn!("Box download failed for {}: {}", doc.name, err);
-                                        let _ = search_engine.index_document(&doc, "");
-                                        indexed_in_batch += 1;
-                                        let _ = store
-                                            .mark_document_failed(&doc.id, &err.to_string())
-                                            .await;
-                                        processed += 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                warn!("Box connector load failed: {}", err);
-                                let _ = store.mark_document_failed(&doc.id, &err).await;
-                                processed += 1;
-                                continue;
-                            }
                         }
-                    }
-                    SourceKind::Imap => {
-                        let Some(ext_id) = doc.external_id.as_deref() else {
-                            let _ = store
-                                .mark_document_failed(&doc.id, "missing IMAP UID")
-                                .await;
-                            processed += 1;
-                            continue;
-                        };
-                        match load_imap_connector(&store, &app_data_dir, &doc.source_id).await {
-                            Ok(connector) => {
-                                match connector.download_item_to_cache(ext_id, &doc.name).await {
-                                    Ok(p) => (p, true),
-                                    Err(err) => {
-                                        warn!("IMAP download failed for {}: {}", doc.name, err);
-                                        let _ = search_engine.index_document(&doc, "");
-                                        indexed_in_batch += 1;
-                                        let _ = store
-                                            .mark_document_failed(&doc.id, &err.to_string())
-                                            .await;
-                                        processed += 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                warn!("IMAP connector load failed: {}", err);
-                                let _ = store.mark_document_failed(&doc.id, &err).await;
-                                processed += 1;
-                                continue;
-                            }
-                        }
-                    }
-                    SourceKind::GoogleDrive => {
-                        let Some(ext_id) = doc.external_id.as_deref() else {
-                            let _ = store
-                                .mark_document_failed(&doc.id, "missing Google Drive file ID")
-                                .await;
-                            processed += 1;
-                            continue;
-                        };
-                        match load_gdrive_connector(&store, &app_data_dir, &doc.source_id).await {
-                            Ok(connector) => {
-                                match connector
-                                    .download_file_with_name(
-                                        ext_id,
-                                        &doc.name,
-                                        doc.mime_type.as_deref(),
-                                    )
-                                    .await
-                                {
-                                    Ok(p) => (p, true),
-                                    Err(err) => {
-                                        warn!(
-                                            "Google Drive download failed for {}: {}",
-                                            doc.name, err
-                                        );
-                                        let _ = search_engine.index_document(&doc, "");
-                                        indexed_in_batch += 1;
-                                        let _ = store
-                                            .mark_document_failed(&doc.id, &err.to_string())
-                                            .await;
-                                        processed += 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                warn!("Google Drive connector load failed: {}", err);
-                                let _ = store.mark_document_failed(&doc.id, &err).await;
-                                processed += 1;
-                                continue;
-                            }
-                        }
-                    }
-                    SourceKind::OneDrive => {
-                        let Some(ext_id) = doc.external_id.as_deref() else {
-                            let _ = store
-                                .mark_document_failed(&doc.id, "missing OneDrive item ID")
-                                .await;
-                            processed += 1;
-                            continue;
-                        };
-                        match load_onedrive_connector(&store, &app_data_dir, &doc.source_id).await {
-                            Ok(connector) => {
-                                match connector.download_file_with_name(ext_id, &doc.name).await {
-                                    Ok(p) => (p, true),
-                                    Err(err) => {
-                                        warn!(
-                                            "OneDrive download failed for {}: {}",
-                                            doc.name, err
-                                        );
-                                        let _ = search_engine.index_document(&doc, "");
-                                        indexed_in_batch += 1;
-                                        let _ = store
-                                            .mark_document_failed(&doc.id, &err.to_string())
-                                            .await;
-                                        processed += 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                warn!("OneDrive connector load failed: {}", err);
-                                let _ = store.mark_document_failed(&doc.id, &err).await;
-                                processed += 1;
-                                continue;
-                            }
-                        }
-                    }
-                    SourceKind::Sftp => {
-                        let Some(ext_id) = doc.external_id.as_deref() else {
-                            let _ = store
-                                .mark_document_failed(&doc.id, "missing SFTP remote path")
-                                .await;
-                            processed += 1;
-                            continue;
-                        };
-                        match load_sftp_connector(&store, &app_data_dir, &doc.source_id).await {
-                            Ok(connector) => {
-                                match connector.download_file_with_name(ext_id, &doc.name).await {
-                                    Ok(p) => (p, true),
-                                    Err(err) => {
-                                        warn!("SFTP download failed for {}: {}", doc.name, err);
-                                        let _ = search_engine.index_document(&doc, "");
-                                        indexed_in_batch += 1;
-                                        let _ = store
-                                            .mark_document_failed(&doc.id, &err.to_string())
-                                            .await;
-                                        processed += 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                warn!("SFTP connector load failed: {}", err);
-                                let _ = store.mark_document_failed(&doc.id, &err).await;
-                                processed += 1;
-                                continue;
-                            }
-                        }
-                    }
-                };
+                    };
 
                 let ext_clone = extractor.clone();
                 let path_clone = local_path.clone();
@@ -311,7 +261,7 @@ pub(crate) fn spawn_extraction_worker(
                 }
 
                 processed += 1;
-                if processed % 5 == 0 {
+                if processed.is_multiple_of(5) {
                     if indexed_in_batch > 0 {
                         if let Err(err) = search_engine.commit() {
                             warn!("tantivy commit failed: {}", err);
@@ -335,8 +285,40 @@ pub(crate) fn spawn_extraction_worker(
     });
 }
 
-/// Periodically poll Box Events API for incremental cloud changes across connected Box sources.
-pub(crate) fn spawn_box_delta_poller(
+async fn poll_cloud_source<C: Connector>(
+    app: &AppHandle,
+    store: &MetadataStore,
+    extract_signal: &Arc<Notify>,
+    connector: &C,
+    src: &SourceInfo,
+) {
+    let cursor = store.get_sync_cursor(&src.id).await.ok().flatten();
+    match connector.poll_changes(src, cursor.as_deref()).await {
+        Ok((events, next_cursor)) => {
+            if let Some(c) = next_cursor.as_deref() {
+                let _ = store.set_sync_cursor(&src.id, Some(c)).await;
+            }
+            if !events.is_empty() {
+                for evt in &events {
+                    let _ = store.apply_change_event(src.kind, evt).await;
+                }
+                extract_signal.notify_one();
+                let _ = app.emit("sync-updated", &src.id);
+            }
+        }
+        Err(err) => {
+            warn!(
+                "{} delta poll failed for {}: {}",
+                src.kind.as_str(),
+                src.name,
+                err
+            );
+        }
+    }
+}
+
+/// Periodically poll Box, Google Drive, and OneDrive delta APIs for incremental cloud changes.
+pub(crate) fn spawn_cloud_delta_poller(
     app: AppHandle,
     store: MetadataStore,
     extract_signal: Arc<Notify>,
@@ -349,30 +331,33 @@ pub(crate) fn spawn_box_delta_poller(
             let Ok(sources) = store.list_sources().await else {
                 continue;
             };
-            for src in sources
-                .into_iter()
-                .filter(|s| s.kind == SourceKind::Box && s.enabled)
-            {
-                let Ok(connector) = load_box_connector(&store, &app_data_dir, &src.id).await else {
-                    continue;
-                };
-                let cursor = store.get_sync_cursor(&src.id).await.ok().flatten();
-                match connector.poll_changes(&src, cursor.as_deref()).await {
-                    Ok((events, next_cursor)) => {
-                        if let Some(c) = next_cursor.as_deref() {
-                            let _ = store.set_sync_cursor(&src.id, Some(c)).await;
-                        }
-                        if !events.is_empty() {
-                            for evt in &events {
-                                let _ = store.apply_change_event(SourceKind::Box, evt).await;
-                            }
-                            extract_signal.notify_one();
-                            let _ = app.emit("sync-updated", &src.id);
+            for src in sources.into_iter().filter(|s| s.enabled) {
+                match src.kind {
+                    SourceKind::Box => {
+                        if let Ok(connector) =
+                            load_box_connector(&store, &app_data_dir, &src.id).await
+                        {
+                            poll_cloud_source(&app, &store, &extract_signal, &connector, &src)
+                                .await;
                         }
                     }
-                    Err(err) => {
-                        warn!("Box delta poll failed for {}: {}", src.name, err);
+                    SourceKind::GoogleDrive => {
+                        if let Ok(connector) =
+                            load_gdrive_connector(&store, &app_data_dir, &src.id).await
+                        {
+                            poll_cloud_source(&app, &store, &extract_signal, &connector, &src)
+                                .await;
+                        }
                     }
+                    SourceKind::OneDrive => {
+                        if let Ok(connector) =
+                            load_onedrive_connector(&store, &app_data_dir, &src.id).await
+                        {
+                            poll_cloud_source(&app, &store, &extract_signal, &connector, &src)
+                                .await;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
