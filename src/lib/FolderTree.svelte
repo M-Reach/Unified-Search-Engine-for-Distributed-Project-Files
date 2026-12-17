@@ -38,21 +38,21 @@
 </script>
 
 {#if children.length > 0}
-  <ul class="mt-0.5 space-y-0.5 {depth > 0 ? 'ml-3 border-l border-slate-200 pl-2' : 'ml-3 border-l border-slate-200 pl-1.5'}">
+  <ul class="mt-0.5 space-y-0.5 {depth > 0 ? 'ml-3 border-l border-slate-200 pl-2 dark:border-slate-800' : 'ml-3 border-l border-slate-200 pl-1.5 dark:border-slate-800'}">
     {#each children as folder (folder.id)}
       {@const hasKids = hasChildren(folder.id)}
       {@const isOpen = !!expanded[folder.id]}
       <li>
         <div
-          class="flex items-center gap-1 rounded px-1.5 py-1 text-xs transition {selectedFolderId === folder.id
-            ? 'bg-blue-50 font-medium text-blue-700'
-            : 'text-slate-600 hover:bg-slate-200/60'}"
+          class="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs transition {selectedFolderId === folder.id
+            ? 'bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300'
+            : 'text-slate-600 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:bg-slate-800/80'}"
         >
           {#if hasKids}
             <button
               type="button"
               onclick={(e) => toggleExpand(folder.id, e)}
-              class="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+              class="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
               aria-label={isOpen ? "Collapse folder" : "Expand folder"}
             >
               {#if isOpen}
@@ -70,7 +70,7 @@
             onclick={() => onSelect(sourceId, folder.id)}
             class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
-            <Folder class="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            <Folder class="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
             <span class="truncate" title={folder.path}>{folder.name}</span>
           </button>
         </div>

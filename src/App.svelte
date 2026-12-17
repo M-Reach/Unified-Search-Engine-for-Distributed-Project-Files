@@ -45,6 +45,7 @@
   let selectedDoc = $state<DocumentRecord | null>(null);
   let status = $state<SystemStatus | null>(null);
   let loading = $state(false);
+  let darkMode = $state(false);
   let hasMore = $state(false);
   let loadingMore = $state(false);
   let retryingFailed = $state(false);
@@ -323,7 +324,30 @@
     }
   }
 
+  function applyTheme(dark: boolean) {
+    darkMode = dark;
+    document.documentElement.classList.toggle("dark", dark);
+    try {
+      localStorage.setItem("unified-search-theme", dark ? "dark" : "light");
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function toggleTheme() {
+    applyTheme(!darkMode);
+  }
+
   onMount(async () => {
+    try {
+      const saved = localStorage.getItem("unified-search-theme");
+      const prefersDark =
+        saved === "dark" ||
+        (saved === null && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      applyTheme(prefersDark);
+    } catch {
+      // ignore
+    }
     window.addEventListener("keydown", handleKeydown);
     await refreshAll();
     try {
@@ -343,7 +367,7 @@
   });
 </script>
 
-<div class="flex h-screen flex-col bg-slate-50 text-slate-900">
+<div class="flex h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
   <SearchBar
     bind:query
     bind:dateFilter
@@ -353,6 +377,7 @@
     {sourceKindFilter}
     {fuzzy}
     {loading}
+    {darkMode}
     {companionStatus}
     onQueryInput={scheduleSearch}
     onClearSearch={() => {
@@ -377,10 +402,11 @@
     }}
     onSyncAll={handleSyncAll}
     onOpenMobileModal={() => (showMobileModal = true)}
+    onToggleTheme={toggleTheme}
   />
 
   {#if errorMsg}
-    <div class="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-800">
+    <div class="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/60 dark:text-amber-200">
       <span>{errorMsg}</span>
       <button type="button" onclick={() => (errorMsg = null)} class="font-medium underline">
         Dismiss
@@ -440,20 +466,20 @@
     />
   </main>
 
-  <footer class="flex items-center justify-between gap-4 border-t border-slate-200 bg-white px-4 py-1.5 text-xs text-slate-500">
+  <footer class="flex items-center justify-between gap-4 border-t border-slate-200 bg-white px-4 py-1.5 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
     <div class="flex flex-wrap items-center gap-2">
       {#if status}
         <span>
-          Sources: <strong class="text-slate-700">{status.sources_count}</strong>
-          &middot; Documents: <strong class="text-slate-700">{status.documents_count}</strong>
-          &middot; Full-text indexed: <strong class="text-slate-700">{status.indexed_count}</strong>
+          Sources: <strong class="text-slate-700 dark:text-slate-200">{status.sources_count}</strong>
+          &middot; Documents: <strong class="text-slate-700 dark:text-slate-200">{status.documents_count}</strong>
+          &middot; Full-text indexed: <strong class="text-slate-700 dark:text-slate-200">{status.indexed_count}</strong>
         </span>
         {#if status.pending_count > 0}
           {@const doneCount = Math.max(0, status.documents_count - status.pending_count)}
           {@const pct = status.documents_count > 0 ? Math.round((doneCount / status.documents_count) * 100) : 0}
-          <span class="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
-            <span class="h-1.5 w-16 overflow-hidden rounded-full bg-blue-200">
-              <span class="block h-full bg-blue-600 transition-all" style="width: {pct}%"></span>
+          <span class="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300">
+            <span class="h-1.5 w-16 overflow-hidden rounded-full bg-indigo-200 dark:bg-indigo-900">
+              <span class="block h-full bg-indigo-600 transition-all dark:bg-indigo-400" style="width: {pct}%"></span>
             </span>
             Indexing… ({status.pending_count} left)
           </span>
@@ -463,7 +489,7 @@
             type="button"
             onclick={handleRetryFailed}
             disabled={retryingFailed}
-            class="rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 transition hover:bg-red-100 disabled:opacity-50"
+            class="rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 transition hover:bg-red-100 disabled:opacity-50 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300 dark:hover:bg-red-900/60"
           >
             {retryingFailed ? "Retrying..." : `Retry failed (${status.failed_count})`}
           </button>
@@ -472,7 +498,7 @@
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="shrink-0 text-slate-400">v0.4.1 &middot; OS Keyring &middot; iOS Companion Ready &middot; Hybrid Search</div>
+    <div class="shrink-0 text-slate-400 dark:text-slate-500">v0.4.1 &middot; OS Keyring &middot; iOS Companion Ready &middot; Hybrid Search</div>
   </footer>
 
   {#if showMobileModal}

@@ -128,29 +128,29 @@
   }
 </script>
 
-<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-  <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl">
+<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+  <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
     <div class="mb-3 flex items-center justify-between">
       <div class="flex items-center gap-2">
         <Cloud class="h-5 w-5 {meta.iconColor}" />
-        <h2 class="text-base font-semibold text-slate-900">{meta.title}</h2>
+        <h2 class="text-base font-semibold text-slate-900 dark:text-slate-100">{meta.title}</h2>
       </div>
       <button
         type="button"
         onclick={onClose}
-        class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+        class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
       >
         <X class="h-4 w-4" />
       </button>
     </div>
 
-    <div class="mb-4 flex rounded-lg bg-slate-100 p-1 text-xs font-medium">
+    <div class="mb-4 flex rounded-lg bg-slate-100 p-1 text-xs font-medium dark:bg-slate-800">
       <button
         type="button"
         onclick={() => (authTab = "oauth")}
         class="flex-1 rounded-md py-1.5 transition {authTab === 'oauth'
-          ? 'bg-white text-slate-900 shadow-xs'
-          : 'text-slate-500 hover:text-slate-700'}"
+          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-slate-100'
+          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'}"
       >
         OAuth 2.0 (Browser)
       </button>
@@ -158,8 +158,8 @@
         type="button"
         onclick={() => (authTab = "token")}
         class="flex-1 rounded-md py-1.5 transition {authTab === 'token'
-          ? 'bg-white text-slate-900 shadow-xs'
-          : 'text-slate-500 hover:text-slate-700'}"
+          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-slate-100'
+          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'}"
       >
         {meta.tokenTabLabel}
       </button>
@@ -167,53 +167,53 @@
 
     <div class="space-y-3 text-xs">
       <div>
-        <label for="cloud-name" class="mb-1 block font-medium text-slate-700">Display Name (optional)</label>
+        <label for="cloud-name" class="mb-1 block font-medium text-slate-700 dark:text-slate-300">Display Name (optional)</label>
         <input
           id="cloud-name"
           type="text"
           bind:value={sourceName}
           placeholder={meta.namePlaceholder}
-          class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+          class="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
         />
       </div>
 
       {#if authTab === "oauth"}
         <div>
-          <label for="cloud-cid" class="mb-1 block font-medium text-slate-700">Client ID</label>
+          <label for="cloud-cid" class="mb-1 block font-medium text-slate-700 dark:text-slate-300">Client ID</label>
           <input
             id="cloud-cid"
             type="text"
             bind:value={clientId}
             placeholder={meta.clientIdPlaceholder}
-            class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+            class="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
           />
         </div>
         <div>
-          <label for="cloud-secret" class="mb-1 block font-medium text-slate-700">Client Secret</label>
+          <label for="cloud-secret" class="mb-1 block font-medium text-slate-700 dark:text-slate-300">Client Secret</label>
           <input
             id="cloud-secret"
             type="password"
             bind:value={clientSecret}
             placeholder={meta.clientSecretPlaceholder}
-            class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+            class="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
           />
         </div>
-        <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500">
+        <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
           {meta.oauthHint}
         </p>
       {:else}
         <div>
-          <label for="cloud-tok" class="mb-1 block font-medium text-slate-700">{meta.tokenLabel}</label>
+          <label for="cloud-tok" class="mb-1 block font-medium text-slate-700 dark:text-slate-300">{meta.tokenLabel}</label>
           <input
             id="cloud-tok"
             type="password"
             bind:value={accessToken}
             placeholder={meta.tokenPlaceholder}
-            class="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+            class="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
           />
         </div>
         {#if meta.tokenHint}
-          <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500">
+          <p class="rounded-md bg-slate-50 p-2 text-[11px] text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
             {meta.tokenHint}
           </p>
         {/if}
@@ -225,7 +225,7 @@
         type="button"
         onclick={onClose}
         disabled={connecting}
-        class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+        class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
       >
         Cancel
       </button>
@@ -233,7 +233,7 @@
         type="button"
         onclick={handleSubmit}
         disabled={connecting}
-        class="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+        class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
       >
         {#if connecting}
           <RefreshCw class="h-3.5 w-3.5 animate-spin" />
