@@ -2,7 +2,7 @@
   import { onMount, onDestroy } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+  import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import { api } from "./lib/api";
   import { computeModifiedAfter, type DateFilter } from "./lib/format";
   import SearchBar from "./lib/components/SearchBar.svelte";
@@ -259,15 +259,7 @@
 
   async function handleOpenDoc(doc: DocumentRecord) {
     try {
-      if (doc.source_kind === "box" && doc.external_id) {
-        await openUrl(`https://app.box.com/file/${doc.external_id}`);
-      } else if (doc.source_kind === "google_drive" && doc.external_id) {
-        await openUrl(`https://drive.google.com/file/d/${doc.external_id}/view`);
-      } else if (doc.source_kind === "onedrive" && doc.external_id) {
-        await openUrl(`https://onedrive.live.com/?id=${encodeURIComponent(doc.external_id)}`);
-      } else {
-        await openPath(doc.path);
-      }
+      await api.openDocument(doc.id);
     } catch (err) {
       errorMsg = String(err);
     }

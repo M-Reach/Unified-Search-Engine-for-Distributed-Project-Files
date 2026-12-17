@@ -7355,6 +7355,7 @@ dependencies = [
  "unified-search-extractor",
  "unified-search-index",
  "unified-search-storage",
+ "url",
  "uuid",
 ]
 

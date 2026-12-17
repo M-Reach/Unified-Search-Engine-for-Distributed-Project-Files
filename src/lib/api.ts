@@ -27,6 +27,7 @@ export const api = {
   }) => invoke<DocumentRecord[]>("list_documents", params),
   searchDocuments: (query: SearchQuery) =>
     invoke<SearchHit[]>("search_documents", { query }),
+  openDocument: (docId: string) => invoke<void>("open_document", { docId }),
   retryFailedExtractions: () => invoke<number>("retry_failed_extractions"),
 
   addLocalSource: (rootPath: string, name: string | null = null) =>

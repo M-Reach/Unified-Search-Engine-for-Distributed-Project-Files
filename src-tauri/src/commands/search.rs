@@ -1,4 +1,7 @@
+use std::path::Path;
+
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_opener::OpenerExt;
 use unified_search_core::{
     DocumentRecord, FolderRecord, SearchHit, SearchMode, SearchQuery, SourceKind, SystemStatus,
 };
@@ -7,6 +10,21 @@ use unified_search_index::{
 };
 
 use crate::state::AppState;
+
+const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "bat", "cmd", "com", "scr", "pif", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+    "ps1", "psm1", "hta", "cpl", "reg", "app", "command", "sh", "dmg", "pkg", "deb", "rpm",
+];
+
+fn is_blocked_executable_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            let lower = ext.to_lowercase();
+            BLOCKED_EXECUTABLE_EXTENSIONS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
 
 #[tauri::command]
 pub async fn get_system_status(state: State<'_, AppState>) -> Result<SystemStatus, String> {
@@ -191,6 +209,75 @@ pub async fn list_folders(
 }
 
 #[tauri::command]
+pub async fn open_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<(), String> {
+    let docs = state
+        .store
+        .get_documents_by_ids(std::slice::from_ref(&doc_id))
+        .await
+        .map_err(|e| e.to_string())?;
+    let doc = docs
+        .get(&doc_id)
+        .ok_or_else(|| format!("Document not found in index: {doc_id}"))?;
+
+    match doc.source_kind {
+        SourceKind::Box => {
+            let ext_id = doc
+                .external_id
+                .as_deref()
+                .ok_or_else(|| "Missing Box file ID".to_string())?;
+            app.opener()
+                .open_url(format!("https://app.box.com/file/{ext_id}"), None::<&str>)
+                .map_err(|e| e.to_string())
+        }
+        SourceKind::GoogleDrive => {
+            let ext_id = doc
+                .external_id
+                .as_deref()
+                .ok_or_else(|| "Missing Google Drive file ID".to_string())?;
+            app.opener()
+                .open_url(
+                    format!("https://drive.google.com/file/d/{ext_id}/view"),
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())
+        }
+        SourceKind::OneDrive => {
+            let ext_id = doc
+                .external_id
+                .as_deref()
+                .ok_or_else(|| "Missing OneDrive item ID".to_string())?;
+            let encoded = url::form_urlencoded::byte_serialize(ext_id.as_bytes()).collect::<String>();
+            app.opener()
+                .open_url(
+                    format!("https://onedrive.live.com/?id={encoded}"),
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())
+        }
+        SourceKind::LocalFs => {
+            let path = Path::new(&doc.path);
+            if is_blocked_executable_extension(path) {
+                return Err(
+                    "Opening executable or script files directly is blocked for safety. Use 'Show in Explorer' instead."
+                        .to_string(),
+                );
+            }
+            app.opener()
+                .open_path(&doc.path, None::<&str>)
+                .map_err(|e| e.to_string())
+        }
+        SourceKind::Imap | SourceKind::Sftp => Err(format!(
+            "Direct open is not supported for {} items",
+            doc.source_kind.as_str()
+        )),
+    }
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn list_documents(
     state: State<'_, AppState>,
@@ -215,4 +302,19 @@ pub async fn list_documents(
         )
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_executable_and_allows_document_extensions() {
+        assert!(is_blocked_executable_extension(Path::new("installer.exe")));
+        assert!(is_blocked_executable_extension(Path::new("SCRIPT.PS1")));
+        assert!(is_blocked_executable_extension(Path::new("run.bat")));
+        assert!(!is_blocked_executable_extension(Path::new("report.pdf")));
+        assert!(!is_blocked_executable_extension(Path::new("model.ifc")));
+        assert!(!is_blocked_executable_extension(Path::new("README")));
+    }
 }
