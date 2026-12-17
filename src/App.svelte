@@ -472,7 +472,7 @@
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="shrink-0 text-slate-400">v0.4.0 &middot; OS Keyring &middot; iOS Companion Ready &middot; Hybrid Search</div>
+    <div class="shrink-0 text-slate-400">v0.4.1 &middot; OS Keyring &middot; iOS Companion Ready &middot; Hybrid Search</div>
   </footer>
 
   {#if showMobileModal}
