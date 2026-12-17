@@ -141,6 +141,7 @@ pub fn run() {
             commands::companion::get_companion_status,
             commands::search::search_documents,
             commands::search::open_document,
+            commands::preview::get_document_preview,
             commands::search::list_folders,
             commands::search::list_documents,
         ])

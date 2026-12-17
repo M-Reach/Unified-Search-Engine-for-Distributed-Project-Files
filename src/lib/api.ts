@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   CompanionStatus,
+  DocumentPreview,
   DocumentRecord,
   FolderRecord,
   SearchHit,
@@ -28,6 +29,8 @@ export const api = {
   searchDocuments: (query: SearchQuery) =>
     invoke<SearchHit[]>("search_documents", { query }),
   openDocument: (docId: string) => invoke<void>("open_document", { docId }),
+  getDocumentPreview: (docId: string) =>
+    invoke<DocumentPreview>("get_document_preview", { docId }),
   retryFailedExtractions: () => invoke<number>("retry_failed_extractions"),
 
   addLocalSource: (rootPath: string, name: string | null = null) =>

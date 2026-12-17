@@ -19,6 +19,7 @@ license = "MIT"
 anyhow = "1.0"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 extractous = "0.3.0"
 imap = "2.4"

@@ -7340,6 +7340,7 @@ name = "unified-search-engine"
 version = "0.4.1"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "qrcode",
  "serde",
  "serde_json",

@@ -86,3 +86,9 @@ export interface CompanionStatus {
   token: string | null;
   qr_svg: string | null;
 }
+
+export type DocumentPreview =
+  | { kind: "image"; mime_type: string; data_base64: string }
+  | { kind: "pdf"; data_base64: string }
+  | { kind: "text"; content: string; format: string; truncated: boolean }
+  | { kind: "unsupported"; reason: string };
