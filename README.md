@@ -1,21 +1,43 @@
 # Unified Search Engine for Distributed Project Files
 
-A cross-platform desktop and mobile-ready app (**Tauri 2.0 + Rust + Svelte 5**) that builds a unified full-text and semantic search index across local and cloud project file sources.
+[![CI (Tests & Type Checks)](https://github.com/M-Reach/Unified-Search-Engine-for-Distributed-Project-Files/actions/workflows/ci.yml/badge.svg)](https://github.com/M-Reach/Unified-Search-Engine-for-Distributed-Project-Files/actions/workflows/ci.yml)
+
+A cross-platform desktop and mobile-ready app (**Tauri 2.0 + Rust + Svelte 5**) that builds a unified full-text and semantic search index across local and cloud project files.
+
+![Unified Search Engine UI](docs/screenshot.png)
 
 ## Features
 
-- **Multi-Source Connectors**
-  - **Local Filesystem** (`local_fs`): Recursive scan and live debounced file watching (`notify`).
-  - **Box Cloud** (`box_api`): OAuth 2.0 or Developer Token, recursive sync, and Events API delta polling.
-  - **Google Drive** (`google_drive`): OAuth 2.0, Drive API v3 scan, Docs/Sheets/Slides export, and Changes API delta sync.
-  - **OneDrive** (`onedrive`): Microsoft Graph OAuth 2.0 and Delta API incremental sync.
-  - **Email** (`imap_mail`): TLS IMAP sync indexing email bodies and PDF/Office attachments.
-  - **NAS / SFTP** (`sftp`): Async SSH/SFTP recursive scan and on-demand extraction.
-- **Full-Text, Fuzzy & Hybrid Search**: `tantivy` BM25 ranking with boosted filename/path fields, typo-tolerant fuzzy matching, highlighted snippets, faceted filters (source, file type, date), and 384-dim semantic vector search combined via Reciprocal Rank Fusion (RRF).
-- **Document Extraction**: Background extraction (`extractous`) for PDF, Word, Excel, PowerPoint, Markdown, CSV, JSON, XML, `.ids`, `.ifc`, and source files.
-- **Credential Security**: OAuth tokens and IMAP/SFTP credentials are stored in the native OS Keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service).
-- **Mobile Companion**: Toggleable local Wi-Fi PWA (`axum` on port `42820`) with QR code pairing, plus a native Tauri 2 iOS target.
+- **Multi-Source Connectors**: Index **Local Folders** (with live file watching), **Box Cloud**, **Google Drive**, **OneDrive**, **Email (IMAP)** (bodies + attachments), and **NAS / SFTP**.
+- **Hybrid, Fuzzy & Offline Semantic Search**: Combines BM25 full-text ranking, typo-tolerant fuzzy matching, highlighted snippets, faceted filters (source, file type, date), and **100% local** 384-dim semantic vector search (no external API keys required) via Reciprocal Rank Fusion.
+- **Background Document Extraction**: Extracts text from PDF, Word, Excel, PowerPoint, and text-based formats (Markdown, CSV, JSON, XML, `.ids`, `.ifc`, and source code).
+- **OS Keyring Credential Security**: Stores OAuth tokens and IMAP/SFTP credentials in the native OS Keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service).
+- **Mobile Companion**: Toggleable local Wi-Fi PWA with QR code pairing, plus a native Tauri 2 iOS target.
 - **3-Pane Explorer UI**: Expandable folder tree, ranked results list, metadata & text preview pane, and keyboard shortcuts (`Ctrl+K`, `↑`/`↓`, `Esc`).
+
+## Getting Started
+
+### Prerequisites
+
+- **Rust** (stable toolchain; on Windows, MSVC Build Tools + Windows 10/11 SDK)
+- **Node.js** (v20+) & **pnpm**
+- **WebView2** (Windows), **WebKitGTK** (Linux), or **WebKit** (macOS)
+
+### Commands
+
+```bash
+# Install frontend dependencies & run in development
+pnpm install
+pnpm tauri dev
+
+# Build production bundle
+pnpm tauri build
+
+# Run Rust tests, Svelte/TS checks, and frontend build
+cargo test --workspace
+pnpm check
+pnpm build
+```
 
 ## Architecture
 
@@ -51,30 +73,6 @@ flowchart TB
 | `crates/connectors/` | Source connectors (`local_fs`, `box_api`, `google_drive`, `onedrive`, `imap_mail`, `sftp`) |
 | `crates/extractor/` | Document text extraction (`extractous`) and pure-Rust mobile fallback |
 | `crates/search/` | Tantivy full-text/fuzzy search and 384-dim semantic vector ranking |
-
-## Getting Started
-
-### Prerequisites
-
-- **Rust** (stable toolchain; on Windows, MSVC Build Tools + Windows 10/11 SDK)
-- **Node.js** (v20+) & **pnpm**
-- **WebView2** (Windows), **WebKitGTK** (Linux), or **WebKit** (macOS)
-
-### Commands
-
-```bash
-# Install frontend dependencies & run in development
-pnpm install
-pnpm tauri dev
-
-# Build production bundle
-pnpm tauri build
-
-# Run Rust tests, Svelte/TS checks, and frontend build
-cargo test --workspace
-pnpm check
-pnpm build
-```
 
 ## OAuth Redirect URIs
 
