@@ -87,4 +87,4 @@ When connecting cloud sources via OAuth 2.0, configure the matching loopback red
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+This project is open-source software distributed under the [MIT License](LICENSE). See the license file for full terms and copyright details.
