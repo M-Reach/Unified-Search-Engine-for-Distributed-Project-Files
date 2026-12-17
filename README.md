@@ -33,8 +33,9 @@ pnpm tauri dev
 # Build production bundle
 pnpm tauri build
 
-# Run Rust tests, Svelte/TS checks, and frontend build
+# Run Rust tests, frontend tests, type checks, and production build
 cargo test --workspace
+pnpm test
 pnpm check
 pnpm build
 ```
@@ -53,6 +54,7 @@ flowchart TB
     DB["crates/storage (SQLite WAL + OS Keyring Vault)"]
 
     UI <--> IPC
+    IPC --> PWA
     PWA <--> Search
     PWA <--> DB
     IPC --> Conn
@@ -60,8 +62,9 @@ flowchart TB
     IPC --> Search
     IPC --> DB
     Conn -.-> Core
-    Ext --> Search
-    Ext --> DB
+    Ext -.-> Core
+    Search -.-> Core
+    DB -.-> Core
 ```
 
 | Path | Role |
