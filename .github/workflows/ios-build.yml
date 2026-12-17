@@ -52,23 +52,7 @@ jobs:
         run: pnpm tauri ios init --ci
 
       - name: Build unsigned iOS Simulator app (.app)
-        run: |
-          PROJ=$(find src-tauri/gen/apple -maxdepth 1 -name "*.xcodeproj" | head -n 1)
-          if [ -z "$PROJ" ]; then
-            echo "No .xcodeproj found in src-tauri/gen/apple"
-            exit 1
-          fi
-          SCHEME=$(xcodebuild -project "$PROJ" -list -json | python3 -c "import sys, json; print(json.load(sys.stdin)['project']['schemes'][0])")
-          echo "Building project=$PROJ scheme=$SCHEME"
-          xcodebuild \
-            -project "$PROJ" \
-            -scheme "$SCHEME" \
-            -configuration Debug \
-            -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath src-tauri/gen/apple/build \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+        run: pnpm tauri ios build --debug --ci --target aarch64-apple-ios-sim
 
       - name: Upload iOS Simulator .app artifact
         uses: actions/upload-artifact@v4
