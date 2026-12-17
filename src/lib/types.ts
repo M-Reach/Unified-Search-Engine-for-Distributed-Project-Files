@@ -75,6 +75,8 @@ export interface SystemStatus {
   sources_count: number;
   documents_count: number;
   indexed_count: number;
+  pending_count: number;
+  failed_count: number;
   app_data_dir: string;
 }
 

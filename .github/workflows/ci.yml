@@ -30,6 +30,9 @@ jobs:
       - name: Svelte & TypeScript check
         run: pnpm check
 
+      - name: Frontend unit tests
+        run: pnpm test
+
       - name: Production frontend build
         run: pnpm build
 

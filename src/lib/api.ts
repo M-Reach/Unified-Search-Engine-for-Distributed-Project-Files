@@ -23,9 +23,11 @@ export const api = {
     extension: string | null;
     searchText: string | null;
     limit: number;
+    offset?: number;
   }) => invoke<DocumentRecord[]>("list_documents", params),
   searchDocuments: (query: SearchQuery) =>
     invoke<SearchHit[]>("search_documents", { query }),
+  retryFailedExtractions: () => invoke<number>("retry_failed_extractions"),
 
   addLocalSource: (rootPath: string, name: string | null = null) =>
     invoke<SourceInfo>("add_local_source", { name, rootPath }),

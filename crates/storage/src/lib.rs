@@ -22,6 +22,7 @@ pub struct SyncSummary {
     pub documents_updated: usize,
     pub documents_unchanged: usize,
     pub documents_removed: usize,
+    pub removed_document_ids: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -110,6 +111,22 @@ impl MetadataStore {
 
         Ok((sources_count, documents_count, indexed_count))
     }
+
+    pub async fn pending_and_failed_counts(&self) -> Result<(i64, i64)> {
+        let pending_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE index_status = 'pending'")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let failed_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE index_status = 'failed'")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok((pending_count, failed_count))
+    }
 }
 
 #[cfg(test)]
@@ -197,12 +214,13 @@ mod tests {
         assert_eq!(second.documents_unchanged, 1);
         assert_eq!(second.documents_added, 0);
 
-        // Remove file -> 1 removed
+        // Remove file -> 1 removed and its ID is returned for index pruning
         let third = store
             .sync_source_items("src-1", SourceKind::LocalFs, &items[..1])
             .await
             .unwrap();
         assert_eq!(third.documents_removed, 1);
+        assert_eq!(third.removed_document_ids.len(), 1);
         assert_eq!(
             store
                 .list_documents(Some("src-1"), None, None, None, None, 50)
@@ -211,5 +229,63 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn tracks_pending_failed_counts_retries_failed_and_paginates() {
+        let store = MetadataStore::connect_in_memory().await.unwrap();
+        let src = SourceInfo {
+            id: "src-2".to_string(),
+            name: "Plans".to_string(),
+            kind: SourceKind::LocalFs,
+            root_path: "C:/Plans".to_string(),
+            enabled: true,
+            last_synced_at: None,
+        };
+        store.upsert_source(&src).await.unwrap();
+
+        let now = Utc::now();
+        let items: Vec<RemoteItem> = (1..=3)
+            .map(|i| RemoteItem {
+                external_id: format!("C:/Plans/doc{i}.pdf"),
+                parent_external_id: None,
+                name: format!("doc{i}.pdf"),
+                path: format!("C:/Plans/doc{i}.pdf"),
+                is_folder: false,
+                extension: Some("pdf".to_string()),
+                mime_type: Some("application/pdf".to_string()),
+                size_bytes: 100 * i,
+                created_at: Some(now),
+                modified_at: Some(now),
+                content_hash: None,
+            })
+            .collect();
+        store
+            .sync_source_items("src-2", SourceKind::LocalFs, &items)
+            .await
+            .unwrap();
+
+        assert_eq!(store.pending_and_failed_counts().await.unwrap(), (3, 0));
+
+        let page1 = store
+            .list_documents_paged(Some("src-2"), None, None, None, None, 2, 0)
+            .await
+            .unwrap();
+        let page2 = store
+            .list_documents_paged(Some("src-2"), None, None, None, None, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 1);
+
+        store
+            .mark_document_failed(&page1[0].id, "disk read error")
+            .await
+            .unwrap();
+        assert_eq!(store.pending_and_failed_counts().await.unwrap(), (2, 1));
+
+        let reset = store.reset_failed_to_pending().await.unwrap();
+        assert_eq!(reset, 1);
+        assert_eq!(store.pending_and_failed_counts().await.unwrap(), (3, 0));
     }
 }

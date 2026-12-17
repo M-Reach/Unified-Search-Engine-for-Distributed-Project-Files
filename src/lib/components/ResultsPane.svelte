@@ -10,7 +10,10 @@
     documents: DocumentRecord[];
     hasSources: boolean;
     selectedDocId: string | null;
+    hasMore: boolean;
+    loadingMore: boolean;
     onSelectDoc: (doc: DocumentRecord) => void;
+    onLoadMore: () => void;
   }
 
   let {
@@ -20,7 +23,10 @@
     documents,
     hasSources,
     selectedDocId,
+    hasMore,
+    loadingMore,
     onSelectDoc,
+    onLoadMore,
   }: Props = $props();
 </script>
 
@@ -123,5 +129,18 @@
         </li>
       {/each}
     </ul>
+  {/if}
+
+  {#if hasMore}
+    <div class="border-t border-slate-100 p-3 text-center">
+      <button
+        type="button"
+        onclick={onLoadMore}
+        disabled={loadingMore}
+        class="rounded-md border border-slate-200 bg-slate-50 px-3.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 disabled:opacity-50"
+      >
+        {loadingMore ? "Loading..." : "Load more"}
+      </button>
+    </div>
   {/if}
 </section>

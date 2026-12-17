@@ -27,6 +27,9 @@
     CompanionStatus,
   } from "./lib/types";
 
+  const SEARCH_PAGE_SIZE = 50;
+  const DOC_PAGE_SIZE = 100;
+
   let query = $state("");
   let fuzzy = $state(true);
   let searchMode = $state<SearchMode>("hybrid");
@@ -42,6 +45,9 @@
   let selectedDoc = $state<DocumentRecord | null>(null);
   let status = $state<SystemStatus | null>(null);
   let loading = $state(false);
+  let hasMore = $state(false);
+  let loadingMore = $state(false);
+  let retryingFailed = $state(false);
   let copied = $state(false);
   let errorMsg = $state<string | null>(null);
 
@@ -84,10 +90,11 @@
     }
   }
 
-  async function fetchResults() {
+  async function fetchResults(append = false) {
     try {
       const trimmed = query.trim();
       if (trimmed.length > 0) {
+        const offset = append ? searchHits.length : 0;
         const searchQuery: SearchQuery = {
           text: trimmed,
           filters: {
@@ -99,30 +106,60 @@
           },
           fuzzy,
           mode: searchMode,
-          limit: 100,
-          offset: 0,
+          limit: SEARCH_PAGE_SIZE,
+          offset,
         };
-        searchHits = await api.searchDocuments(searchQuery);
+        const page = await api.searchDocuments(searchQuery);
+        searchHits = append ? [...searchHits, ...page] : page;
+        hasMore = page.length === SEARCH_PAGE_SIZE;
         if (selectedDoc) {
           selectedDoc =
             searchHits.find((h) => h.document.id === selectedDoc?.id)?.document ?? null;
         }
       } else {
         searchHits = [];
-        documents = await api.listDocuments({
+        const offset = append ? documents.length : 0;
+        const page = await api.listDocuments({
           sourceId: selectedSourceId,
           sourceKind: sourceKindFilter === "all" ? null : sourceKindFilter,
           folderId: selectedFolderId,
           extension: selectedExtension,
           searchText: null,
-          limit: 250,
+          limit: DOC_PAGE_SIZE,
+          offset,
         });
+        documents = append ? [...documents, ...page] : page;
+        hasMore = page.length === DOC_PAGE_SIZE;
         if (selectedDoc) {
           selectedDoc = documents.find((d) => d.id === selectedDoc?.id) ?? null;
         }
       }
     } catch (err) {
       errorMsg = String(err);
+    }
+  }
+
+  async function handleLoadMore() {
+    if (loadingMore || !hasMore) return;
+    loadingMore = true;
+    try {
+      await fetchResults(true);
+    } finally {
+      loadingMore = false;
+    }
+  }
+
+  async function handleRetryFailed() {
+    if (retryingFailed) return;
+    retryingFailed = true;
+    errorMsg = null;
+    try {
+      await api.retryFailedExtractions();
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      retryingFailed = false;
     }
   }
 
@@ -396,7 +433,10 @@
       {documents}
       hasSources={sources.length > 0}
       selectedDocId={selectedDoc?.id ?? null}
+      {hasMore}
+      {loadingMore}
       onSelectDoc={(doc) => (selectedDoc = doc)}
+      onLoadMore={handleLoadMore}
     />
 
     <PreviewPane
@@ -408,17 +448,39 @@
     />
   </main>
 
-  <footer class="flex items-center justify-between border-t border-slate-200 bg-white px-4 py-1.5 text-xs text-slate-500">
-    <div>
+  <footer class="flex items-center justify-between gap-4 border-t border-slate-200 bg-white px-4 py-1.5 text-xs text-slate-500">
+    <div class="flex flex-wrap items-center gap-2">
       {#if status}
-        Sources: <strong class="text-slate-700">{status.sources_count}</strong>
-        &middot; Documents: <strong class="text-slate-700">{status.documents_count}</strong>
-        &middot; Full-text indexed: <strong class="text-slate-700">{status.indexed_count}</strong>
+        <span>
+          Sources: <strong class="text-slate-700">{status.sources_count}</strong>
+          &middot; Documents: <strong class="text-slate-700">{status.documents_count}</strong>
+          &middot; Full-text indexed: <strong class="text-slate-700">{status.indexed_count}</strong>
+        </span>
+        {#if status.pending_count > 0}
+          {@const doneCount = Math.max(0, status.documents_count - status.pending_count)}
+          {@const pct = status.documents_count > 0 ? Math.round((doneCount / status.documents_count) * 100) : 0}
+          <span class="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
+            <span class="h-1.5 w-16 overflow-hidden rounded-full bg-blue-200">
+              <span class="block h-full bg-blue-600 transition-all" style="width: {pct}%"></span>
+            </span>
+            Indexing… ({status.pending_count} left)
+          </span>
+        {/if}
+        {#if status.failed_count > 0}
+          <button
+            type="button"
+            onclick={handleRetryFailed}
+            disabled={retryingFailed}
+            class="rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 transition hover:bg-red-100 disabled:opacity-50"
+          >
+            {retryingFailed ? "Retrying..." : `Retry failed (${status.failed_count})`}
+          </button>
+        {/if}
       {:else}
         Connecting to Rust backend...
       {/if}
     </div>
-    <div class="text-slate-400">v0.4.0 &middot; OS Keyring &middot; iOS Companion Ready &middot; Hybrid Search</div>
+    <div class="shrink-0 text-slate-400">v0.4.0 &middot; OS Keyring &middot; iOS Companion Ready &middot; Hybrid Search</div>
   </footer>
 
   {#if showMobileModal}

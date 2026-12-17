@@ -285,9 +285,24 @@ pub(crate) fn spawn_extraction_worker(
     });
 }
 
+fn prune_deleted_from_index(search_engine: &TantivySearchEngine, removed_ids: &[String]) {
+    if removed_ids.is_empty() {
+        return;
+    }
+    for doc_id in removed_ids {
+        if let Err(err) = search_engine.delete_document(doc_id) {
+            warn!("failed to prune deleted doc {} from tantivy: {}", doc_id, err);
+        }
+    }
+    if let Err(err) = search_engine.commit() {
+        warn!("tantivy commit failed after pruning deleted docs: {}", err);
+    }
+}
+
 async fn poll_cloud_source<C: Connector>(
     app: &AppHandle,
     store: &MetadataStore,
+    search_engine: &TantivySearchEngine,
     extract_signal: &Arc<Notify>,
     connector: &C,
     src: &SourceInfo,
@@ -299,9 +314,13 @@ async fn poll_cloud_source<C: Connector>(
                 let _ = store.set_sync_cursor(&src.id, Some(c)).await;
             }
             if !events.is_empty() {
+                let mut removed_ids = Vec::new();
                 for evt in &events {
-                    let _ = store.apply_change_event(src.kind, evt).await;
+                    if let Ok(ids) = store.apply_change_event(src.kind, evt).await {
+                        removed_ids.extend(ids);
+                    }
                 }
+                prune_deleted_from_index(search_engine, &removed_ids);
                 extract_signal.notify_one();
                 let _ = app.emit("sync-updated", &src.id);
             }
@@ -321,6 +340,7 @@ async fn poll_cloud_source<C: Connector>(
 pub(crate) fn spawn_cloud_delta_poller(
     app: AppHandle,
     store: MetadataStore,
+    search_engine: Arc<TantivySearchEngine>,
     extract_signal: Arc<Notify>,
     app_data_dir: PathBuf,
 ) {
@@ -337,24 +357,45 @@ pub(crate) fn spawn_cloud_delta_poller(
                         if let Ok(connector) =
                             load_box_connector(&store, &app_data_dir, &src.id).await
                         {
-                            poll_cloud_source(&app, &store, &extract_signal, &connector, &src)
-                                .await;
+                            poll_cloud_source(
+                                &app,
+                                &store,
+                                &search_engine,
+                                &extract_signal,
+                                &connector,
+                                &src,
+                            )
+                            .await;
                         }
                     }
                     SourceKind::GoogleDrive => {
                         if let Ok(connector) =
                             load_gdrive_connector(&store, &app_data_dir, &src.id).await
                         {
-                            poll_cloud_source(&app, &store, &extract_signal, &connector, &src)
-                                .await;
+                            poll_cloud_source(
+                                &app,
+                                &store,
+                                &search_engine,
+                                &extract_signal,
+                                &connector,
+                                &src,
+                            )
+                            .await;
                         }
                     }
                     SourceKind::OneDrive => {
                         if let Ok(connector) =
                             load_onedrive_connector(&store, &app_data_dir, &src.id).await
                         {
-                            poll_cloud_source(&app, &store, &extract_signal, &connector, &src)
-                                .await;
+                            poll_cloud_source(
+                                &app,
+                                &store,
+                                &search_engine,
+                                &extract_signal,
+                                &connector,
+                                &src,
+                            )
+                            .await;
                         }
                     }
                     _ => {}
@@ -367,6 +408,7 @@ pub(crate) fn spawn_cloud_delta_poller(
 pub(crate) async fn start_source_watcher(
     app: AppHandle,
     store: MetadataStore,
+    search_engine: Arc<TantivySearchEngine>,
     connector: LocalFsConnector,
     extract_signal: Arc<Notify>,
     watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -386,9 +428,14 @@ pub(crate) async fn start_source_watcher(
     let source_kind = source.kind;
     let handle = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
-            if let Err(err) = store.apply_change_event(source_kind, &event).await {
-                warn!("failed to apply change event for {}: {}", event.path, err);
-                continue;
+            match store.apply_change_event(source_kind, &event).await {
+                Ok(removed_ids) => {
+                    prune_deleted_from_index(&search_engine, &removed_ids);
+                }
+                Err(err) => {
+                    warn!("failed to apply change event for {}: {}", event.path, err);
+                    continue;
+                }
             }
             extract_signal.notify_one();
             let _ = app.emit("sync-updated", &source_id);

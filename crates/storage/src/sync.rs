@@ -205,6 +205,7 @@ impl MetadataStore {
                     .await
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
                 summary.documents_removed += 1;
+                summary.removed_document_ids.push(old_id.clone());
             }
         }
 
@@ -239,13 +240,25 @@ impl MetadataStore {
     }
 
     /// Apply a single incremental change event from a live file watcher or cloud delta API.
+    /// Returns any document IDs deleted from storage so callers can prune full-text indexes.
     pub async fn apply_change_event(
         &self,
         source_kind: SourceKind,
         event: &ChangeEvent,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
+        let mut removed_ids = Vec::new();
         match event.kind {
             ChangeKind::Deleted => {
+                let rows: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM documents WHERE source_id = ?1 AND path = ?2",
+                )
+                .bind(&event.source_id)
+                .bind(&event.path)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                removed_ids.extend(rows);
+
                 sqlx::query("DELETE FROM documents WHERE source_id = ?1 AND path = ?2")
                     .bind(&event.source_id)
                     .bind(&event.path)
@@ -340,7 +353,7 @@ impl MetadataStore {
                 }
             }
         }
-        Ok(())
+        Ok(removed_ids)
     }
 
     async fn find_folder_id_by_path(

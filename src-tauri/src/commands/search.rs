@@ -1,4 +1,4 @@
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use unified_search_core::{
     DocumentRecord, FolderRecord, SearchHit, SearchMode, SearchQuery, SourceKind, SystemStatus,
 };
@@ -15,11 +15,18 @@ pub async fn get_system_status(state: State<'_, AppState>) -> Result<SystemStatu
         .counts()
         .await
         .map_err(|e| e.to_string())?;
+    let (pending_count, failed_count) = state
+        .store
+        .pending_and_failed_counts()
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(SystemStatus {
         sources_count,
         documents_count,
         indexed_count,
+        pending_count,
+        failed_count,
         app_data_dir: state.app_data_dir.display().to_string(),
     })
 }
@@ -31,16 +38,45 @@ pub async fn trigger_extraction(state: State<'_, AppState>) -> Result<(), String
 }
 
 #[tauri::command]
+pub async fn retry_failed_extractions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let reset = state
+        .store
+        .reset_failed_to_pending()
+        .await
+        .map_err(|e| e.to_string())?;
+    if reset > 0 {
+        state.extract_signal.notify_one();
+        let _ = app.emit("sync-updated", "retry-failed");
+    }
+    Ok(reset)
+}
+
+#[tauri::command]
 pub async fn search_documents(
     state: State<'_, AppState>,
     query: SearchQuery,
 ) -> Result<Vec<SearchHit>, String> {
     let limit = query.limit.clamp(1, 200);
+    let offset = query.offset;
+    let fetch_window = offset.saturating_add(limit).min(500);
 
     let keyword_hits: Vec<RawSearchHit> = match query.mode {
-        SearchMode::Keyword | SearchMode::Hybrid => {
+        SearchMode::Keyword => {
             let engine = state.search_engine.clone();
             let q = query.clone();
+            tokio::task::spawn_blocking(move || engine.search(&q))
+                .await
+                .map_err(|e| format!("search task panicked: {e}"))?
+                .map_err(|e| e.to_string())?
+        }
+        SearchMode::Hybrid => {
+            let engine = state.search_engine.clone();
+            let mut q = query.clone();
+            q.limit = fetch_window;
+            q.offset = 0;
             tokio::task::spawn_blocking(move || engine.search(&q))
                 .await
                 .map_err(|e| format!("search task panicked: {e}"))?
@@ -76,7 +112,7 @@ pub async fn search_documents(
                 .filter(|(_, sim)| *sim > 0.08)
                 .collect();
             scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-            scored.truncate(limit);
+            scored.truncate(fetch_window);
             scored
         }
         SearchMode::Keyword => Vec::new(),
@@ -92,6 +128,8 @@ pub async fn search_documents(
                 .max(1e-5);
             semantic_ranked
                 .into_iter()
+                .skip(offset)
+                .take(limit)
                 .map(|(doc_id, sim)| RawSearchHit {
                     doc_id,
                     score: (sim / max_sim).clamp(0.0, 1.0),
@@ -99,7 +137,11 @@ pub async fn search_documents(
                 })
                 .collect()
         }
-        SearchMode::Hybrid => reciprocal_rank_fusion(&keyword_hits, &semantic_ranked, limit),
+        SearchMode::Hybrid => reciprocal_rank_fusion(&keyword_hits, &semantic_ranked, fetch_window)
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect(),
     };
 
     let ids: Vec<String> = combined.iter().map(|h| h.doc_id.clone()).collect();
@@ -149,6 +191,7 @@ pub async fn list_folders(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn list_documents(
     state: State<'_, AppState>,
     source_id: Option<String>,
@@ -157,16 +200,18 @@ pub async fn list_documents(
     extension: Option<String>,
     search_text: Option<String>,
     limit: Option<i64>,
+    offset: Option<i64>,
 ) -> Result<Vec<DocumentRecord>, String> {
     state
         .store
-        .list_documents(
+        .list_documents_paged(
             source_id.as_deref(),
             source_kind,
             folder_id.as_deref(),
             extension.as_deref(),
             search_text.as_deref(),
             limit.unwrap_or(200),
+            offset.unwrap_or(0),
         )
         .await
         .map_err(|e| e.to_string())

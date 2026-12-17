@@ -55,6 +55,13 @@ async fn register_and_sync_source<C: Connector, T: Serialize>(
         .await
         .map_err(|e| e.to_string())?;
 
+    if !summary.removed_document_ids.is_empty() {
+        for doc_id in &summary.removed_document_ids {
+            let _ = state.search_engine.delete_document(doc_id);
+        }
+        let _ = state.search_engine.commit();
+    }
+
     if init_delta_cursor {
         if let Ok((_, Some(cursor))) = connector.poll_changes(&source, None).await {
             let _ = state.store.set_sync_cursor(&source.id, Some(&cursor)).await;
@@ -137,6 +144,13 @@ pub async fn add_local_source(
         .await
         .map_err(|e| e.to_string())?;
 
+    if !summary.removed_document_ids.is_empty() {
+        for doc_id in &summary.removed_document_ids {
+            let _ = state.search_engine.delete_document(doc_id);
+        }
+        let _ = state.search_engine.commit();
+    }
+
     info!(
         "Added local source '{}' ({}): {} folders, {} docs",
         source.name, source.root_path, summary.folders_synced, summary.documents_added
@@ -145,6 +159,7 @@ pub async fn add_local_source(
     start_source_watcher(
         app.clone(),
         state.store.clone(),
+        state.search_engine.clone(),
         state.local_connector.clone(),
         state.extract_signal.clone(),
         state.watchers.clone(),
@@ -578,6 +593,13 @@ pub async fn sync_source(
         .sync_source_items(&source.id, source.kind, &items)
         .await
         .map_err(|e| e.to_string())?;
+
+    if !summary.removed_document_ids.is_empty() {
+        for doc_id in &summary.removed_document_ids {
+            let _ = state.search_engine.delete_document(doc_id);
+        }
+        let _ = state.search_engine.commit();
+    }
 
     state.extract_signal.notify_one();
     let _ = app.emit("sync-updated", &source.id);

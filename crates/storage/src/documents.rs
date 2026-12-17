@@ -48,6 +48,30 @@ impl MetadataStore {
         search_text: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DocumentRecord>> {
+        self.list_documents_paged(
+            source_id,
+            source_kind,
+            folder_id,
+            extension,
+            search_text,
+            limit,
+            0,
+        )
+        .await
+    }
+
+    /// Paginated document listing with optional metadata filters.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_documents_paged(
+        &self,
+        source_id: Option<&str>,
+        source_kind: Option<SourceKind>,
+        folder_id: Option<&str>,
+        extension: Option<&str>,
+        search_text: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<DocumentRecord>> {
         let pattern = search_text
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -72,7 +96,7 @@ impl MetadataStore {
               AND (?4 IS NULL OR LOWER(extension) = ?4)
               AND (?5 IS NULL OR LOWER(name) LIKE ?5 OR LOWER(path) LIKE ?5 OR LOWER(COALESCE(text_preview, '')) LIKE ?5)
             ORDER BY modified_at DESC, name ASC
-            LIMIT ?6
+            LIMIT ?6 OFFSET ?7
             "#,
         )
         .bind(source_id)
@@ -81,6 +105,7 @@ impl MetadataStore {
         .bind(ext_norm)
         .bind(pattern)
         .bind(limit.max(1))
+        .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -199,6 +224,17 @@ impl MetadataStore {
     pub async fn reset_indexed_to_pending(&self) -> Result<u64> {
         let res = sqlx::query(
             "UPDATE documents SET index_status = 'pending' WHERE index_status = 'indexed'",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(res.rows_affected())
+    }
+
+    /// Reset failed documents back to `pending` so the extraction worker retries them.
+    pub async fn reset_failed_to_pending(&self) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE documents SET index_status = 'pending', error_message = NULL WHERE index_status = 'failed'",
         )
         .execute(&self.pool)
         .await

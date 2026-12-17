@@ -78,6 +78,7 @@ pub fn run() {
             spawn_cloud_delta_poller(
                 app.handle().clone(),
                 store.clone(),
+                search_engine.clone(),
                 extract_signal.clone(),
                 app_data_dir.clone(),
             );
@@ -87,6 +88,7 @@ pub fn run() {
                 .unwrap_or_default();
             let app_handle = app.handle().clone();
             let store_clone = store.clone();
+            let search_clone = search_engine.clone();
             let connector_clone = local_connector.clone();
             let signal_clone = extract_signal.clone();
             let watchers_clone = watchers.clone();
@@ -95,6 +97,7 @@ pub fn run() {
                     start_source_watcher(
                         app_handle.clone(),
                         store_clone.clone(),
+                        search_clone.clone(),
                         connector_clone.clone(),
                         signal_clone.clone(),
                         watchers_clone.clone(),
@@ -132,6 +135,7 @@ pub fn run() {
             commands::sources::remove_source,
             commands::sources::sync_source,
             commands::search::trigger_extraction,
+            commands::search::retry_failed_extractions,
             commands::companion::start_companion,
             commands::companion::stop_companion,
             commands::companion::get_companion_status,

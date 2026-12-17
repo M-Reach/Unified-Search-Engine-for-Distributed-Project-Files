@@ -146,5 +146,9 @@ pub struct SystemStatus {
     pub sources_count: i64,
     pub documents_count: i64,
     pub indexed_count: i64,
+    #[serde(default)]
+    pub pending_count: i64,
+    #[serde(default)]
+    pub failed_count: i64,
     pub app_data_dir: String,
 }

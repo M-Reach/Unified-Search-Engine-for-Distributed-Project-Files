@@ -200,13 +200,22 @@ async fn api_status(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.store.counts().await {
-        Ok((sources_count, documents_count, indexed_count)) => Json(SystemStatus {
-            sources_count,
-            documents_count,
-            indexed_count,
-            app_data_dir: state.app_data_dir.clone(),
-        })
-        .into_response(),
+        Ok((sources_count, documents_count, indexed_count)) => {
+            let (pending_count, failed_count) = state
+                .store
+                .pending_and_failed_counts()
+                .await
+                .unwrap_or((0, 0));
+            Json(SystemStatus {
+                sources_count,
+                documents_count,
+                indexed_count,
+                pending_count,
+                failed_count,
+                app_data_dir: state.app_data_dir.clone(),
+            })
+            .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
