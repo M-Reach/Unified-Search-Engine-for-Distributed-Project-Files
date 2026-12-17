@@ -52,7 +52,7 @@ jobs:
         run: pnpm tauri ios init --ci
 
       - name: Build unsigned iOS Simulator app (.app)
-        run: pnpm tauri ios build --debug --ci --target aarch64-apple-ios-sim
+        run: pnpm tauri ios build --debug --ci --target aarch64-sim
 
       - name: Upload iOS Simulator .app artifact
         uses: actions/upload-artifact@v4
